@@ -1003,11 +1003,11 @@ static void dn_clear_irq(void)
 	dn_reg_w(DN_REG_INTR_STATUS(0U), 0xffffffffU);
 }
 
-static uint32_t dn_wait_irq(uint32_t mask)
+static uint32_t dn_wait_irq_lim(uint32_t mask, uint32_t max_iter)
 {
 	uint32_t i, st;
 
-	for (i = 0; i < 2000000U; i++) {
+	for (i = 0; i < max_iter; i++) {
 		st = dn_reg_r(DN_REG_INTR_STATUS(0U));
 		if (st & mask)
 			return st;
@@ -1015,6 +1015,11 @@ static uint32_t dn_wait_irq(uint32_t mask)
 			udelay(1);
 	}
 	return 0;
+}
+
+static uint32_t dn_wait_irq(uint32_t mask)
+{
+	return dn_wait_irq_lim(mask, 2000000U);
 }
 
 static void dn_select(void)
@@ -1428,7 +1433,31 @@ static int dn_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 
 	dn_clear_irq();
 	dn_cmd(0x10U);
-	(void)dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	/*
+	 * Program-confirm wait.  The array program was already acknowledged by
+	 * PROGRAM_COMP above, so INT_ACT should follow within tPROG (<1 ms).
+	 * If this IP never raises INT_ACT for the 0x10 command, the old
+	 * unbounded 2M-iteration wait cost hundreds of milliseconds per page
+	 * write (and per block during a UBI rebuild).  Probe once with a short
+	 * bound, report it, and afterwards just sample the status.
+	 */
+	{
+		static uint8_t no_int_act;
+		uint32_t cst;
+
+		if (no_int_act) {
+			cst = dn_wait_irq_lim(DN_INTR_INT_ACT | DN_INTR_TIME_OUT, 256U);
+		} else {
+			uint64_t w0 = get_time_ms();
+
+			cst = dn_wait_irq_lim(DN_INTR_INT_ACT | DN_INTR_TIME_OUT, 100000U);
+			if (!(cst & DN_INTR_INT_ACT)) {
+				no_int_act = 1U;
+				bprintf("[NAND] Denali program-confirm: no INT_ACT after %u ms (st=0x%08x), not waiting for it again\n",
+					(unsigned)(get_time_ms() - w0), (unsigned)cst);
+			}
+		}
+	}
 	return 0;
 }
 

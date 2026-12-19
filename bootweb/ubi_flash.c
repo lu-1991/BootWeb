@@ -1186,13 +1186,19 @@ static int is_page_all_ff(const uint8_t *pg)
 int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
-	uint32_t i, good = 0, formatted = 0;
+#if defined(SOC_SG350H)
+	static uint8_t pg1[NAND_PAGE_SIZE];
+#endif
+	uint32_t i, good = 0, formatted = 0, skipped = 0;
 
 	bprintf("[BootWeb] Rebuilding unified UBI (%u blocks)...\n", UBI_PART_NR_BLKS);
 
 	for (i = 0; i < UBI_PART_NR_BLKS; i++) {
 		uint32_t blk = UBI_PART_START_BLK + i;
 		uint64_t old_ec = 0, new_ec = 1ULL;
+#if defined(SOC_SG350H)
+		int already = 0;
+#endif
 
 		if (is_part_block_bad(i))
 			continue;
@@ -1200,43 +1206,63 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 
 #if defined(SOC_SG350H)
 		/* SG350H Denali parallel NAND: a fresh UBI format starts every PEB
-		 * at erase counter 1, so skip the extra page-0 read that only
-		 * carries the old erase counter forward.  Saves one full page read
-		 * per block on the slow PIO path. */
+		 * at erase counter 1.  Resume support: a PEB that already carries
+		 * a clean EC header (EC=1, default seq) and has an erased page 1
+		 * was formatted by an earlier, interrupted rebuild, so leave it
+		 * alone.  Restarting a half-finished rebuild then only costs the
+		 * remaining blocks instead of all 1336. */
+		{
+			uint64_t r_ec = 0;
+			uint32_t r_seq = 0;
+
+			if (nand_read_page(blk, 0, pg) == 0 &&
+			    parse_ec_hdr(pg, &r_ec, &r_seq) == 0 &&
+			    r_ec == 1ULL && r_seq == UBI_DEFAULT_SEQ &&
+			    nand_read_page(blk, 1, pg1) == 0 &&
+			    is_page_all_ff(pg1))
+				already = 1;
+		}
 		(void)old_ec;
 #else
 		if (nand_read_page(blk, 0, pg) == 0 && parse_ec_hdr(pg, &old_ec, NULL) == 0)
 			new_ec = old_ec + 1ULL;
 #endif
 
-		if (nand_erase_block(blk) != 0) {
-			ubi_invalidate_cache();
-			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：擦除物理块 %u 出错", blk);
-			return -1;
-		}
-		build_clean_ec_page(pg, new_ec, UBI_DEFAULT_SEQ);
-		if (nand_write_page(blk, 0, pg) != 0) {
-			ubi_invalidate_cache();
-			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：写入头部 %u 出错", blk);
-			return -1;
-		}
-#if !defined(SOC_SG350H)
-		/* SG350H: skip the read-back verify.  nand_write_page() already
-		 * checks the controller's PROGRAM_FAIL / timeout interrupt, and
-		 * one extra full page read per PEB is a large cost on the slow
-		 * Denali PIO path. */
-		if (nand_read_page(blk, 0, pg) != 0 || be32_r(pg) != UBI_EC_MAGIC) {
-			ubi_invalidate_cache();
-			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：回读校验 %u 出错", blk);
-			return -1;
-		}
+#if defined(SOC_SG350H)
+		if (already) {
+			skipped++;
+		} else
 #endif
+		{
+			if (nand_erase_block(blk) != 0) {
+				ubi_invalidate_cache();
+				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：擦除物理块 %u 出错", blk);
+				return -1;
+			}
+			build_clean_ec_page(pg, new_ec, UBI_DEFAULT_SEQ);
+			if (nand_write_page(blk, 0, pg) != 0) {
+				ubi_invalidate_cache();
+				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：写入头部 %u 出错", blk);
+				return -1;
+			}
+#if !defined(SOC_SG350H)
+			/* SG350H: skip the read-back verify.  nand_write_page() already
+			 * checks the controller's PROGRAM_FAIL / timeout interrupt, and
+			 * one extra full page read per PEB is a large cost on the slow
+			 * Denali PIO path. */
+			if (nand_read_page(blk, 0, pg) != 0 || be32_r(pg) != UBI_EC_MAGIC) {
+				ubi_invalidate_cache();
+				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：回读校验 %u 出错", blk);
+				return -1;
+			}
+#endif
+		}
 		formatted++;
 		if ((formatted % 32U) == 0U)
 			led_set(GPIO_LED_WAN, (formatted >> 5) & 1U);
 		if ((formatted % 128U) == 0U || i + 1U == UBI_PART_NR_BLKS)
-			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks (%u ms)\n",
-				i + 1U, UBI_PART_NR_BLKS, (unsigned)get_time_ms());
+			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks (%u ms, %u already formatted)\n",
+				i + 1U, UBI_PART_NR_BLKS, (unsigned)get_time_ms(), skipped);
 	}
 	led_set(GPIO_LED_WAN, 1);
 
@@ -1390,17 +1416,31 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 int mtd8_flash_image(const uint8_t *img, size_t img_len, char *msg_buf, size_t msg_sz)
 {
 	int ubi_ready = 0;
+	int is_ubi = 0, is_sysup = 0;
 
 	ubi_get_status(&ubi_ready, NULL, NULL, NULL, NULL);
-	if (!ubi_ready) {
-		bsnprintf(msg_buf, msg_sz, "首次刷机请先点击「重建 UBI」，完成后再上传固件刷机");
+
+	if (img_len >= 512 && be32_r(img) == UBI_EC_MAGIC) {
+		is_ubi = 1;
+	} else if (img_len >= 1024 && bw_memcmp(img + 257, "ustar", 5) == 0) {
+		is_sysup = 1;
+	} else {
+		bsnprintf(msg_buf, msg_sz, "不支持的固件格式（请上传 factory-ubi.bin 或 sysupgrade.bin）");
 		return -1;
 	}
 
-	if (img_len >= 512 && be32_r(img) == UBI_EC_MAGIC) {
-		return flash_raw_ubi_to_part(img, img_len, msg_buf, msg_sz);
+	if (!ubi_ready) {
+		/* flash_raw_ubi_to_part() erases every good PEB of the UBI
+		 * partition and writes a clean EC header (plus the payload), so a
+		 * prior "重建 UBI" pass is optional: the firmware image formats
+		 * the partition itself.  Skipping it saves a whole erase+program
+		 * sweep over 1336 blocks on SG350H's PIO Denali path. */
+		bprintf("[BootWeb] UBI not pre-formatted: image will format the partition directly\n");
 	}
-	if (img_len >= 1024 && bw_memcmp(img + 257, "ustar", 5) == 0) {
+
+	if (is_ubi)
+		return flash_raw_ubi_to_part(img, img_len, msg_buf, msg_sz);
+	if (is_sysup) {
 		uint8_t *synth = (uint8_t *)SYNTH_UBI_ADDR;
 		size_t synth_len = 0;
 		if (build_ubi_from_sysupgrade(img, img_len, synth, &synth_len,
