@@ -674,7 +674,7 @@ static int check_oem_mtd_table(const char *out, const char **detected_model,
 		       strstr(out, "mtd8: 02800000") != NULL && strstr(out, "\"kernel2\"") != NULL;
 	int is_sg350h = strstr(out, "\"kernel0\"") != NULL &&
 			strstr(out, "\"GN25L95_datas\"") != NULL &&
-			strstr(out, "mtd7: 06000000") != NULL && strstr(out, "\"others\"") != NULL;
+			strstr(out, "mtd7: 00600000") != NULL && strstr(out, "\"others\"") != NULL;
 
 	if (is_sg350h) {
 		if (detected_model)
