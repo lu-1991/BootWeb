@@ -859,9 +859,9 @@ static int is_writable_block(uint32_t block)
  * Controller setup mirrors the mainline Linux "denali" driver plus the ZXIC
  * quirks (no DMA, hardware ECC fixup, ECC geometry 512 B step / 4-bit BCH /
  * 8 ECC bytes per step, 2 OOB bytes skipped for the bad-block marker).  OEM
- * U-Boot has already clocked the controller, but its timing registers may be
- * conservative or (after a controller reset) unprogrammed, so nand_init()
- * checks them and applies datasheet-derived values when that is safe.
+ * U-Boot has already clocked and timed the controller; nand_init() only
+ * reports the timing registers and restores known-good OEM values if the
+ * controller came out of reset unprogrammed.
  */
 #define DN_REG_BASE			0x01000000UL
 #define DN_HOST_BASE			0x01080000UL
@@ -894,7 +894,7 @@ static int is_writable_block(uint32_t block)
 #define DN_REG_REVISION			0x370U
 
 #define DN_WE_2_RE_MASK			0x3fU	/* TWHR2_AND_WE_2_RE[5:0] */
-#define DN_ADDR_2_DATA_MASK		0x7fU	/* TCWAW_AND_ADDR_2_DATA[6:0] */
+#define DN_ADDR_2_DATA_MASK		0x3fU	/* [5:0], fits old and new IP */
 #define DN_RE_2_WE_MASK			0x3fU
 #define DN_ACC_CLKS_MASK		0x0fU
 #define DN_RDWR_EN_LO_MASK		0x1fU
@@ -1054,63 +1054,30 @@ static void dn_set_spare(uint32_t on)
 }
 
 /*
- * Denali bus timing check / programming.
+ * Denali bus timing check.
  *
- * The OEM U-Boot that chain-loads BootWeb usually leaves the Denali timing
- * registers at conservative values.  Mainline denali_setup_interface()
- * derives them from the NAND datasheet timings and the clk_x period; the
- * same computation for the Toshiba TC58BVG1S3HTA00 (SLC, 2K+64) with
- * clk_x = 100 MHz (t_x = 10 ns, ZX279133 nand_xclk fixed-clock) gives:
+ * The OEM U-Boot that chain-loads BootWeb programs the Denali timing
+ * registers before jumping here, and those values are the ones proven to
+ * work on real SG350H hardware (rev 0x0500, measured):
  *
- *   tREA_max=20, tRHOH_min=25, tRP_min=tWP_min=12, tRC_min=tWC_min=25,
- *   tREH_min=tWH_min=10, tRHW_min=30, tRHZ_max=60, tWHR_min=60,
- *   tADL_min=70, tCS_min=20, tCEA_max=25  (all ns; data_setup_on_host=10)
+ *   ACC_CLKS=4  RDWR_EN_LO=7  RDWR_EN_HI=3  RE_2_WE=20  RE_2_RE=20
+ *   WE_2_RE=50  ADDR_2_DATA=40  CS_SETUP=6
  *
- * Result (clk_x cycles): ACC_CLKS=4, RDWR_EN_LO_CNT=2, RDWR_EN_HI_CNT=1,
- * RE_2_WE=3, RE_2_RE=6, WE_2_RE=6, ADDR_2_DATA=7, CS_SETUP_CNT=0.
+ * Tightening them to the TC58BVG1S3HTA00 datasheet minimum assuming the
+ * 100 MHz nand_xclk fixed-clock (ACC=4 LO=2 HI=1 RE_2_WE=3 RE_2_RE=6
+ * WE_2_RE=6 ADDR_2_DATA=7 CS=0) made READ ID succeed but the first page
+ * read stall the controller, so the real clk_x is evidently faster than
+ * the DTS value or the ZX IP needs extra margin.  Do not derive timing
+ * from the datasheet here.
  *
- * Policy:
- *   - any register field still 0  -> controller timing was never set up,
- *     program the computed values;
- *   - every current field >= computed value -> U-Boot was more conservative
- *     than the datasheet requires, tighten to the computed values;
- *   - some field < computed value -> probably a slower clk_x than 100 MHz;
- *     leave the registers untouched and only report them.
- * Non-timing bits of shared registers are preserved.
+ * Policy: only report the live registers.  If the controller was reset
+ * and every field reads back 0 (never programmed), restore the known-good
+ * OEM values above.  Non-timing bits of shared registers are preserved.
  */
-static uint32_t dn_div_up(uint32_t a, uint32_t b)
-{
-	return (a + b - 1U) / b;
-}
-
 static void dn_timing_init(void)
 {
-	const uint32_t t_x = 10U;		/* ns, 100 MHz clk_x */
-	uint32_t acc_clks, re_2_we, re_2_re, we_2_re, addr_2_data;
-	uint32_t rdwr_en_lo, rdwr_en_hi, rdwr_en_lo_hi, cs_setup;
 	uint32_t cur_acc, cur_lo, cur_hi, cur_re2we, cur_re2re, cur_we2re;
-	uint32_t cur_a2d, cur_cs, v, apply;
-
-	re_2_we = dn_div_up(30U, t_x);				/* tRHW_min */
-	re_2_re = dn_div_up(60U, t_x);				/* tRHZ_max */
-	we_2_re = dn_div_up(60U, t_x);				/* tWHR_min */
-	addr_2_data = dn_div_up(70U, t_x);			/* tADL_min */
-	rdwr_en_hi = dn_div_up(10U, t_x);			/* max(tREH,tWH) */
-	rdwr_en_lo = dn_div_up(12U, t_x);			/* max(tRP,tWP) */
-	acc_clks = dn_div_up(20U + 10U, t_x);			/* tREA + host */
-	if (rdwr_en_lo < acc_clks - 25U / t_x)
-		rdwr_en_lo = acc_clks - 25U / t_x;
-	rdwr_en_lo_hi = dn_div_up(25U, t_x);			/* max(tRC,tWC) */
-	if (rdwr_en_lo < rdwr_en_lo_hi - rdwr_en_hi)
-		rdwr_en_lo = rdwr_en_lo_hi - rdwr_en_hi;
-	acc_clks = (acc_clks + rdwr_en_lo + dn_div_up(25U, t_x)) / 2U;
-	cs_setup = 0U;
-	if (dn_div_up(20U, t_x) > rdwr_en_lo &&
-	    dn_div_up(20U, t_x) - rdwr_en_lo > cs_setup)
-		cs_setup = dn_div_up(20U, t_x) - rdwr_en_lo;
-	if (dn_div_up(25U, t_x) > acc_clks &&
-	    dn_div_up(25U, t_x) - acc_clks > cs_setup)
-		cs_setup = dn_div_up(25U, t_x) - acc_clks;
+	uint32_t cur_a2d, cur_cs, v;
 
 	cur_we2re = dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE) & DN_WE_2_RE_MASK;
 	cur_a2d = dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA) & DN_ADDR_2_DATA_MASK;
@@ -1121,60 +1088,50 @@ static void dn_timing_init(void)
 	cur_cs = dn_reg_r(DN_REG_CS_SETUP_CNT) & DN_CS_SETUP_MASK;
 	cur_re2re = dn_reg_r(DN_REG_RE_2_RE) & DN_RE_2_RE_MASK;
 
-	bprintf("[NAND] Denali timing current: acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
+	bprintf("[NAND] Denali timing: acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
 		cur_acc, cur_lo, cur_hi, cur_re2we, cur_re2re, cur_we2re,
 		cur_a2d, cur_cs);
 
-	if (cur_acc == 0U || cur_lo == 0U || cur_hi == 0U || cur_re2we == 0U ||
-	    cur_re2re == 0U || cur_we2re == 0U || cur_a2d == 0U) {
-		apply = 1U;		/* never programmed */
-	} else if (cur_acc >= acc_clks && cur_lo >= rdwr_en_lo &&
-		   cur_hi >= rdwr_en_hi && cur_re2we >= re_2_we &&
-		   cur_re2re >= re_2_re && cur_we2re >= we_2_re &&
-		   cur_a2d >= addr_2_data && cur_cs >= cs_setup) {
-		apply = 1U;		/* conservative, tighten */
-	} else {
-		apply = 0U;		/* already at least as fast, keep */
-	}
+	if (cur_acc != 0U && cur_lo != 0U && cur_hi != 0U &&
+	    cur_re2we != 0U && cur_re2re != 0U && cur_we2re != 0U &&
+	    cur_a2d != 0U)
+		return;		/* OEM timing present, keep it */
 
-	if (apply) {
-		v = dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE);
-		v = (v & ~DN_WE_2_RE_MASK) | (we_2_re & DN_WE_2_RE_MASK);
-		dn_reg_w(DN_REG_TWHR2_AND_WE_2_RE, v);
+	bprintf("[NAND] Denali timing: registers unprogrammed, restoring OEM values\n");
 
-		v = dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA);
-		v = (v & ~DN_ADDR_2_DATA_MASK) | (addr_2_data & DN_ADDR_2_DATA_MASK);
-		dn_reg_w(DN_REG_TCWAW_AND_ADDR_2_DATA, v);
+	v = dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE);
+	v = (v & ~DN_WE_2_RE_MASK) | 50U;
+	dn_reg_w(DN_REG_TWHR2_AND_WE_2_RE, v);
 
-		v = dn_reg_r(DN_REG_RE_2_WE);
-		v = (v & ~DN_RE_2_WE_MASK) | (re_2_we & DN_RE_2_WE_MASK);
-		dn_reg_w(DN_REG_RE_2_WE, v);
+	v = dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA);
+	v = (v & ~DN_ADDR_2_DATA_MASK) | 40U;
+	dn_reg_w(DN_REG_TCWAW_AND_ADDR_2_DATA, v);
 
-		v = dn_reg_r(DN_REG_ACC_CLKS);
-		v = (v & ~DN_ACC_CLKS_MASK) | (acc_clks & DN_ACC_CLKS_MASK);
-		dn_reg_w(DN_REG_ACC_CLKS, v);
+	v = dn_reg_r(DN_REG_RE_2_WE);
+	v = (v & ~DN_RE_2_WE_MASK) | 20U;
+	dn_reg_w(DN_REG_RE_2_WE, v);
 
-		v = dn_reg_r(DN_REG_RDWR_EN_LO_CNT);
-		v = (v & ~DN_RDWR_EN_LO_MASK) | (rdwr_en_lo & DN_RDWR_EN_LO_MASK);
-		dn_reg_w(DN_REG_RDWR_EN_LO_CNT, v);
+	v = dn_reg_r(DN_REG_ACC_CLKS);
+	v = (v & ~DN_ACC_CLKS_MASK) | 4U;
+	dn_reg_w(DN_REG_ACC_CLKS, v);
 
-		v = dn_reg_r(DN_REG_RDWR_EN_HI_CNT);
-		v = (v & ~DN_RDWR_EN_HI_MASK) | (rdwr_en_hi & DN_RDWR_EN_HI_MASK);
-		dn_reg_w(DN_REG_RDWR_EN_HI_CNT, v);
+	v = dn_reg_r(DN_REG_RDWR_EN_LO_CNT);
+	v = (v & ~DN_RDWR_EN_LO_MASK) | 7U;
+	dn_reg_w(DN_REG_RDWR_EN_LO_CNT, v);
 
-		v = dn_reg_r(DN_REG_CS_SETUP_CNT);
-		v = (v & ~DN_CS_SETUP_MASK) | (cs_setup & DN_CS_SETUP_MASK);
-		dn_reg_w(DN_REG_CS_SETUP_CNT, v);
+	v = dn_reg_r(DN_REG_RDWR_EN_HI_CNT);
+	v = (v & ~DN_RDWR_EN_HI_MASK) | 3U;
+	dn_reg_w(DN_REG_RDWR_EN_HI_CNT, v);
 
-		v = dn_reg_r(DN_REG_RE_2_RE);
-		v = (v & ~DN_RE_2_RE_MASK) | (re_2_re & DN_RE_2_RE_MASK);
-		dn_reg_w(DN_REG_RE_2_RE, v);
-	}
+	v = dn_reg_r(DN_REG_CS_SETUP_CNT);
+	v = (v & ~DN_CS_SETUP_MASK) | 6U;
+	dn_reg_w(DN_REG_CS_SETUP_CNT, v);
 
-	bprintf("[NAND] Denali timing %s: target acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u, now acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
-		apply ? "applied" : "kept",
-		acc_clks, rdwr_en_lo, rdwr_en_hi, re_2_we, re_2_re, we_2_re,
-		addr_2_data, cs_setup,
+	v = dn_reg_r(DN_REG_RE_2_RE);
+	v = (v & ~DN_RE_2_RE_MASK) | 20U;
+	dn_reg_w(DN_REG_RE_2_RE, v);
+
+	bprintf("[NAND] Denali timing restored: acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
 		dn_reg_r(DN_REG_ACC_CLKS) & DN_ACC_CLKS_MASK,
 		dn_reg_r(DN_REG_RDWR_EN_LO_CNT) & DN_RDWR_EN_LO_MASK,
 		dn_reg_r(DN_REG_RDWR_EN_HI_CNT) & DN_RDWR_EN_HI_MASK,
