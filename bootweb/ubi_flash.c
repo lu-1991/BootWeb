@@ -2049,6 +2049,30 @@ int uboot_env_ensure_order(void)
 	return 1;
 }
 
+/* Return 1 while any restorable partition still carries a UBI# erase-counter
+ * header on its first good block (i.e. the 167 MiB UBI rebuilt by BootWeb has
+ * not been fully overwritten by OEM backups yet). */
+static int restorable_parts_still_ubi(void)
+{
+	static uint8_t pg[NAND_PAGE_SIZE];
+	uint32_t cnt = 0, idx, i;
+	const struct mtd_info_entry *tbl = get_mtd_table(&cnt);
+
+	for (idx = FIRST_RESTORABLE_MTD_IDX; idx <= LAST_RESTORABLE_MTD_IDX && idx < cnt; idx++) {
+		uint32_t start_blk = tbl[idx].offset / NAND_BLOCK_SIZE;
+		uint32_t nr_blks = tbl[idx].size / NAND_BLOCK_SIZE;
+		for (i = 0; i < nr_blks; i++) {
+			if (nand_block_is_bad(start_blk + i))
+				continue;
+			if (nand_read_page(start_blk + i, 0, pg) == 0 &&
+			    be32_r(pg) == UBI_EC_MAGIC)
+				return 1;
+			break;
+		}
+	}
+	return 0;
+}
+
 static int write_verified_good_blocks(uint32_t start_blk, uint32_t nr_blks,
 				      const uint8_t *img, uint32_t write_bytes,
 				      const char *tag, char *msg_buf, size_t msg_sz)
@@ -2357,7 +2381,8 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 
 	{
 		struct zxbw_state st;
-		if (zxbw_load_state(&st) == 0 && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT)) {
+		if (zxbw_load_state(&st) == 0 && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT) &&
+		    !restorable_parts_still_ubi()) {
 			st.reserved0 &= (uint8_t)~ZXBW_FLAG_UBI_REBUILT;
 			zxbw_save_state(&st);
 		}
@@ -2399,6 +2424,14 @@ int bootweb_boot_oem_once(char *msg_buf, size_t msg_sz)
 int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 {
 	uint32_t i;
+	struct zxbw_state st;
+
+	if (zxbw_load_state(&st) == 0 && (st.reserved0 & ZXBW_FLAG_UBI_REBUILT)) {
+		bsnprintf(msg_buf, msg_sz,
+			  "安全拦截：检测到曾执行「重建 UBI」，请先还原 mtd%u ~ mtd%u 原厂分区备份，再卸载 BootWeb！",
+			  FIRST_RESTORABLE_MTD_IDX, LAST_RESTORABLE_MTD_IDX);
+		return -1;
+	}
 
 	if (!verify_oem_k1_on_flash()) {
 		bsnprintf(msg_buf, msg_sz,
@@ -2445,6 +2478,6 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 #endif
 
 	bsnprintf(msg_buf, msg_sz,
-		  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已清空 BootWeb 分区），设备正在重启进入原厂系统...");
+		  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已擦除 BootWeb 引导镜像与状态块），设备正在重启进入原厂系统...");
 	return 0;
 }

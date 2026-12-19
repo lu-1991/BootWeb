@@ -1119,8 +1119,33 @@ int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
 		return 0;
 	}
 	if (st & DN_INTR_ECC_UNCOR) {
-		bprintf("[NAND] Denali uncorrectable ECC blk=%u pg=%u\n", block, page);
-		return -1;
+		/* OEM Linux-written pages (jffs2 / plugin data in wlan..phoneapp1)
+		 * do not verify with the U-Boot ECC layout (U-Boot-written env and
+		 * kernel1 pages do).  Fall back to a raw (ECC-disabled) reread of
+		 * the main area so backups and scans still see the payload instead
+		 * of 0xff. */
+		dn_select();
+		dn_reg_w(DN_REG_ECC_ENABLE, 0U);
+		dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+		dn_clear_irq();
+		dn_cmd(0x00U);
+		dn_page_addr(0U, page_idx);
+		dn_cmd(0x30U);
+		st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+		if (!(st & DN_INTR_INT_ACT))
+			return -1;
+		dn_clear_irq();
+		addr = DN_MAP01 | page_idx;
+		for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+			w = dn_host_r(addr);
+			bw_memcpy(buf + i * 4U, &w, 4U);
+		}
+		st = dn_wait_irq(DN_INTR_PAGE_XFER_INC | DN_INTR_TIME_OUT);
+		if (!(st & DN_INTR_PAGE_XFER_INC))
+			return -1;
+		if (st & DN_INTR_ERASED_PAGE)
+			bw_memset(buf, 0xff, DN_PAGE_SIZE);
+		return 0;
 	}
 	return 0;
 }
