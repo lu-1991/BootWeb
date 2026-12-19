@@ -475,6 +475,8 @@ static int scan_ubi_kernel_fast(uint32_t *k_vol_out, uint32_t *k_lebs_out)
 	return 0;
 }
 
+static int is_page_all_ff(const uint8_t *pg);
+
 static int verify_kernel_fit_header(uint32_t *kernel_bytes_out)
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
@@ -507,8 +509,9 @@ void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,
 		static uint8_t pg[NAND_PAGE_SIZE];
 		static uint32_t ec_seq[UBI_PART_NR_BLKS];
 		static uint8_t ec_ok[UBI_PART_NR_BLKS];
+		static uint8_t empty_ok[UBI_PART_NR_BLKS];
 		uint32_t i, bad = 0, good = 0, front_good = 0, rear_good = 0;
-		uint32_t ec_valid = 0;
+		uint32_t ec_valid = 0, empty_cnt = 0;
 		uint64_t ec_sum = 0;
 		uint32_t cands[8];
 		uint32_t cand_cnt[8];
@@ -518,6 +521,7 @@ void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,
 		uint32_t kbytes = 0;
 
 		bw_memset(ec_ok, 0, sizeof(ec_ok));
+		bw_memset(empty_ok, 0, sizeof(empty_ok));
 		bw_memset(cands, 0, sizeof(cands));
 		bw_memset(cand_cnt, 0, sizeof(cand_cnt));
 
@@ -538,8 +542,13 @@ void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,
 
 			if (nand_read_page(blk, 0, pg) != 0)
 				continue;
-			if (parse_ec_hdr(pg, &ec_val, &seq) != 0)
+			if (parse_ec_hdr(pg, &ec_val, &seq) != 0) {
+				if (is_page_all_ff(pg)) {
+					empty_ok[i] = 1U;
+					empty_cnt++;
+				}
 				continue;
+			}
 
 			ec_ok[i] = 1U;
 			ec_seq[i] = seq;
@@ -587,6 +596,23 @@ void ubi_get_status(int *ubi_ready, int *fw_ok, uint32_t *bad_cnt,
 			    front_match + rear_match + 2U >= good) {
 				ready = 1;
 			}
+		}
+
+		if (!ready && good >= UBI_PART_MIN_GOOD) {
+			/* rtl9617c-uboot style rebuild: the partition is only
+			 * erased, not pre-filled with EC headers.  A blank MTD is
+			 * auto-formatted by the UBI stack on attach, so accept a
+			 * partition where every good PEB is either blank or carries
+			 * the dominant image sequence. */
+			uint32_t covered = 0;
+
+			for (i = 0; i < UBI_PART_NR_BLKS; i++) {
+				if (empty_ok[i] ||
+				    (ec_ok[i] && ec_seq[i] == best_seq))
+					covered++;
+			}
+			if (covered + 2U >= good)
+				ready = 1;
 		}
 
 		if (ready && verify_kernel_fit_header(&kbytes) == 0)
@@ -1186,18 +1212,14 @@ static int is_page_all_ff(const uint8_t *pg)
 int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
-#if defined(SOC_SG350H)
-	static uint8_t pg1[NAND_PAGE_SIZE];
-#endif
 	uint32_t i, good = 0, formatted = 0, skipped = 0;
 
 	bprintf("[BootWeb] Rebuilding unified UBI (%u blocks)...\n", UBI_PART_NR_BLKS);
 
 	for (i = 0; i < UBI_PART_NR_BLKS; i++) {
 		uint32_t blk = UBI_PART_START_BLK + i;
+#if !defined(SOC_SG350H)
 		uint64_t old_ec = 0, new_ec = 1ULL;
-#if defined(SOC_SG350H)
-		int already = 0;
 #endif
 
 		if (is_part_block_bad(i))
@@ -1205,63 +1227,45 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 		good++;
 
 #if defined(SOC_SG350H)
-		/* SG350H Denali parallel NAND: a fresh UBI format starts every PEB
-		 * at erase counter 1.  Resume support: a PEB that already carries
-		 * a clean EC header (EC=1, default seq) and has an erased page 1
-		 * was formatted by an earlier, interrupted rebuild, so leave it
-		 * alone.  Restarting a half-finished rebuild then only costs the
-		 * remaining blocks instead of all 1336. */
-		{
-			uint64_t r_ec = 0;
-			uint32_t r_seq = 0;
-
-			if (nand_read_page(blk, 0, pg) == 0 &&
-			    parse_ec_hdr(pg, &r_ec, &r_seq) == 0 &&
-			    r_ec == 1ULL && r_seq == UBI_DEFAULT_SEQ &&
-			    nand_read_page(blk, 1, pg1) == 0 &&
-			    is_page_all_ff(pg1))
-				already = 1;
+		/* SG350H, rtl9617c-uboot style: erase only, no per-PEB EC header
+		 * write.  A completely erased MTD is auto-formatted by the UBI
+		 * stack when it attaches (late_analysis -> create_empty_lvol), so
+		 * pre-filling all 1336 PEBs with EC headers only doubles the work
+		 * (one page program per PEB) and forces an extra page read per
+		 * PEB.  PEBs that are already blank are skipped, so an interrupted
+		 * rebuild resumes instead of starting over. */
+		if (nand_read_page(blk, 0, pg) == 0 && is_page_all_ff(pg)) {
+			skipped++;
+		} else if (nand_erase_block(blk) != 0) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：擦除物理块 %u 出错", blk);
+			return -1;
 		}
-		(void)old_ec;
 #else
 		if (nand_read_page(blk, 0, pg) == 0 && parse_ec_hdr(pg, &old_ec, NULL) == 0)
 			new_ec = old_ec + 1ULL;
-#endif
-
-#if defined(SOC_SG350H)
-		if (already) {
-			skipped++;
-		} else
-#endif
-		{
-			if (nand_erase_block(blk) != 0) {
-				ubi_invalidate_cache();
-				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：擦除物理块 %u 出错", blk);
-				return -1;
-			}
-			build_clean_ec_page(pg, new_ec, UBI_DEFAULT_SEQ);
-			if (nand_write_page(blk, 0, pg) != 0) {
-				ubi_invalidate_cache();
-				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：写入头部 %u 出错", blk);
-				return -1;
-			}
-#if !defined(SOC_SG350H)
-			/* SG350H: skip the read-back verify.  nand_write_page() already
-			 * checks the controller's PROGRAM_FAIL / timeout interrupt, and
-			 * one extra full page read per PEB is a large cost on the slow
-			 * Denali PIO path. */
-			if (nand_read_page(blk, 0, pg) != 0 || be32_r(pg) != UBI_EC_MAGIC) {
-				ubi_invalidate_cache();
-				bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：回读校验 %u 出错", blk);
-				return -1;
-			}
-#endif
+		if (nand_erase_block(blk) != 0) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：擦除物理块 %u 出错", blk);
+			return -1;
 		}
+		build_clean_ec_page(pg, new_ec, UBI_DEFAULT_SEQ);
+		if (nand_write_page(blk, 0, pg) != 0) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：写入头部 %u 出错", blk);
+			return -1;
+		}
+		if (nand_read_page(blk, 0, pg) != 0 || be32_r(pg) != UBI_EC_MAGIC) {
+			ubi_invalidate_cache();
+			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：回读校验 %u 出错", blk);
+			return -1;
+		}
+#endif
 		formatted++;
 		if ((formatted % 32U) == 0U)
 			led_set(GPIO_LED_WAN, (formatted >> 5) & 1U);
 		if ((formatted % 128U) == 0U || i + 1U == UBI_PART_NR_BLKS)
-			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks (%u ms, %u already formatted)\n",
+			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks (%u ms, %u already blank)\n",
 				i + 1U, UBI_PART_NR_BLKS, (unsigned)get_time_ms(), skipped);
 	}
 	led_set(GPIO_LED_WAN, 1);
@@ -1289,10 +1293,12 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 				 char *msg_buf, size_t msg_sz)
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
+#if !defined(SOC_SG350H)
 	static uint8_t pg1[NAND_PAGE_SIZE];
 	static uint64_t old_ec[UBI_PART_NR_BLKS];
 	static uint32_t old_seq_arr[UBI_PART_NR_BLKS];
 	static uint8_t ec_valid_arr[UBI_PART_NR_BLKS];
+#endif
 	uint32_t i, good_blks = 0, need_pebs;
 	uint32_t target_seq, wrote_peb = 0;
 
@@ -1309,6 +1315,7 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 	need_pebs = (uint32_t)(ubi_len / NAND_BLOCK_SIZE);
 
 	for (i = 0; i < UBI_PART_NR_BLKS; i++) {
+#if !defined(SOC_SG350H)
 		uint32_t blk = UBI_PART_START_BLK + i;
 		uint64_t ec = 0;
 		uint32_t seq = 0;
@@ -1324,6 +1331,13 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 			old_seq_arr[i] = seq;
 			ec_valid_arr[i] = 1;
 		}
+#else
+		/* SG350H: EC restarts at 1 (same as the erase-only rebuild), so
+		 * there is no need to read the old EC header of every PEB. */
+		if (is_part_block_bad(i))
+			continue;
+		good_blks++;
+#endif
 	}
 
 	if (need_pebs + 16U > good_blks) {
@@ -1337,7 +1351,11 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 
 	for (i = 0; i < UBI_PART_NR_BLKS; i++) {
 		uint32_t blk = UBI_PART_START_BLK + i;
+#if defined(SOC_SG350H)
+		uint64_t ec = 1ULL;
+#else
 		uint64_t ec = old_ec[i];
+#endif
 
 		if (is_part_block_bad(i))
 			continue;
@@ -1378,6 +1396,18 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 				bprintf("[BootWeb] Flash progress: %u / %u PEBs\n",
 					wrote_peb, need_pebs);
 		} else {
+#if defined(SOC_SG350H)
+			/* Erase-only tail cleanup (rtl9617c-uboot style): a blank PEB
+			 * is a free PEB for UBI, so the ~1000 unused blocks do not
+			 * need a clean EC header programmed into them. */
+			if (nand_read_page(blk, 0, pg) == 0 && is_page_all_ff(pg)) {
+				/* already blank */
+			} else if (nand_erase_block(blk) != 0) {
+				ubi_invalidate_cache();
+				bsnprintf(msg_buf, msg_sz, "清理剩余块 %u 失败", blk);
+				return -1;
+			}
+#else
 			/* Fast skip if tail block is already a clean empty PEB with matching seq */
 			if (ec_valid_arr[i] && old_seq_arr[i] == target_seq &&
 			    nand_read_page(blk, 1, pg1) == 0 && is_page_all_ff(pg1))
@@ -1394,6 +1424,7 @@ static int flash_raw_ubi_to_part(const uint8_t *ubi, size_t ubi_len,
 				bsnprintf(msg_buf, msg_sz, "写入空闲 EC 头失败 (%u)", blk);
 				return -1;
 			}
+#endif
 		}
 
 		led_set(GPIO_LED_WAN, (i & 1U) ? 1 : 0);
