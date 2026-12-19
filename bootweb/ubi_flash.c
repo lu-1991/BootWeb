@@ -724,6 +724,101 @@ static int is_legacy_merged_part(const char *name)
 #endif
 }
 
+#if defined(SOC_SG350H)
+/*
+ * SG350H: the ZWRT/lede SG350H DTB describes the shared UBI as an mtd-concat
+ * of ubiconcat0 (0x00200000, 32 MiB) and ubiconcat1 (0x04c00000, 179 MiB),
+ * i.e. 211 MiB.  BootWeb owns a single 167 MiB UBI region at
+ * 0x05800000..0x0ff00000, so re-point the two concat members at two
+ * contiguous halves of that region and shrink /ubi-concat's "ubi" partition
+ * to 0xa700000 (1336 PEBs).  The concat node then yields a "ubi" mtd at the
+ * right flash offset, and the kernel's auto-attach / ubiblock rootfs patches
+ * find ubi0:rootfs without touching bootargs.
+ */
+#define SG350H_UBI_START	0x05800000U
+#define SG350H_UBI_HALF		0x05380000U	/* 668 PEBs */
+#define SG350H_UBI_HALF2	(SG350H_UBI_START + SG350H_UBI_HALF)
+#define SG350H_UBI_SIZE		0x0a700000U	/* 1336 PEBs */
+
+static int patch_inner_dtb_sg350h(uint8_t *dtb, uint32_t dtb_len)
+{
+	uint32_t totalsize, struct_off, strings_off, strings_sz, struct_sz, struct_end;
+	uint32_t pos;
+	int depth = 0, modified = 0;
+	const char *names[10];
+
+	if (dtb_len < 40U || be32_r(dtb) != FDT_MAGIC)
+		return 0;
+	totalsize = be32_r(dtb + 4U);
+	struct_off = be32_r(dtb + 8U);
+	strings_off = be32_r(dtb + 12U);
+	strings_sz = be32_r(dtb + 32U);
+	struct_sz = be32_r(dtb + 36U);
+	if (totalsize > dtb_len || struct_off < 40U || struct_off > totalsize ||
+	    struct_sz > totalsize - struct_off || strings_off > totalsize ||
+	    strings_sz > totalsize - strings_off)
+		return 0;
+	struct_end = struct_off + struct_sz;
+	pos = struct_off;
+	for (depth = 0; depth < 10; depth++)
+		names[depth] = "";
+
+	while (pos < struct_end) {
+		uint32_t tok = 0, plen = 0, pval_off = 0;
+		const char *sname = NULL;
+
+		if (fdt_next_token(dtb, struct_end, strings_off, strings_sz,
+				   &pos, &tok, &sname, &plen, &pval_off) != 0)
+			break;
+		if (tok == FDT_END)
+			break;
+		if (tok == FDT_BEGIN_NODE) {
+			if (depth < 9)
+				names[depth + 1] = sname ? sname : "";
+			depth++;
+		} else if (tok == FDT_END_NODE) {
+			if (depth > 0)
+				depth--;
+		} else if (tok == FDT_PROP && depth == 2 &&
+			   bw_strcmp(names[2], "ubi-concat") == 0 && plen == 4U &&
+			   (bw_strcmp(sname, "zte,boot-mode-mask") == 0 ||
+			    bw_strcmp(sname, "zte,boot-mode-match") == 0)) {
+			/* Force the parallel-NAND concat node active regardless
+			 * of the boot-mode strap value read from boot-ctrl. */
+			be32_w(dtb + pval_off, 0U);
+			modified = 1;
+		} else if (tok == FDT_PROP && plen == 8U &&
+			   bw_strcmp(sname, "reg") == 0) {
+			/* NAND partitions node (not the SPI-flash mirror) */
+			if (depth == 6 &&
+			    bw_strcmp(names[2], "soc") == 0 &&
+			    bw_strcmp(names[3], "nand-controller@1000000") == 0 &&
+			    bw_strcmp(names[4], "nand@0") == 0 &&
+			    bw_strcmp(names[5], "partitions") == 0) {
+				if (bw_strcmp(names[6], "partition@200000") == 0) {
+					be32_w(dtb + pval_off, SG350H_UBI_START);
+					be32_w(dtb + pval_off + 4U, SG350H_UBI_HALF);
+					modified = 1;
+				} else if (bw_strcmp(names[6], "partition@4c00000") == 0) {
+					be32_w(dtb + pval_off, SG350H_UBI_HALF2);
+					be32_w(dtb + pval_off + 4U, SG350H_UBI_HALF);
+					modified = 1;
+				}
+			} else if (depth == 4 &&
+				   bw_strcmp(names[2], "ubi-concat") == 0 &&
+				   bw_strcmp(names[3], "partitions") == 0 &&
+				   bw_strcmp(names[4], "partition@0") == 0) {
+				be32_w(dtb + pval_off, 0U);
+				be32_w(dtb + pval_off + 4U, SG350H_UBI_SIZE);
+				modified = 1;
+			}
+		}
+	}
+
+	return modified;
+}
+#endif
+
 static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 {
 	uint32_t totalsize, struct_off, strings_off, strings_sz, struct_sz, struct_end;
@@ -735,9 +830,9 @@ static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 	if (dtb_len < 40U || be32_r(dtb) != FDT_MAGIC)
 		return 0;
 #if defined(SOC_SG350H)
-	/* SG350H FIT/DTB is model-specific and already matches its UBI layout;
-	 * leave it untouched to avoid corrupting the vendor kernel. */
-	return 0;
+	/* SG350H: retarget the vendor mtd-concat UBI at BootWeb's 167 MiB
+	 * unified region instead of leaving the 211 MiB layout in place. */
+	return patch_inner_dtb_sg350h(dtb, dtb_len);
 #endif
 	totalsize = be32_r(dtb + 4U);
 	struct_off = be32_r(dtb + 8U);
@@ -992,7 +1087,9 @@ int mtd8_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size)
 	}
 
 	if (patch_fit_fdt_large_ubi(dst, total_sz)) {
-#if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+		bprintf("[BootWeb] Patched kernel FIT FDT: mtd-concat UBI -> unified 167 MiB @0x05800000\n");
+#elif defined(SOC_ZX279133)
 		bprintf("[BootWeb] Patched legacy kernel FIT FDT for unified 185 MiB UBI\n");
 #elif defined(SOC_ZX279132)
 		bprintf("[BootWeb] Patched legacy kernel FIT FDT for unified 193 MiB UBI\n");
@@ -1080,12 +1177,59 @@ static int tar_ends_with(const char *name, const char *suffix)
 	return bw_strcmp(name + nl - sl, suffix) == 0;
 }
 
+/*
+ * ZTE ONU kernel-slot wrapper ("0x99999999" 480-byte header, as produced by
+ * lede's zte-onu-kernel-slot for SG350H and homologous zxboot boards).
+ * Returns 1 when the header was recognised and stripped, 0 for a bare FIT,
+ * -1 on a corrupt header.
+ */
+static int zte_onu_unwrap_fit(const uint8_t *kern, size_t kern_len,
+			      const uint8_t **fit_out, size_t *fit_len_out,
+			      char *msg_buf, size_t msg_sz)
+{
+	static const uint8_t magic[16] = {
+		0x99, 0x99, 0x99, 0x99, 0x44, 0x44, 0x44, 0x44,
+		0x55, 0x55, 0x55, 0x55, 0xaa, 0xaa, 0xaa, 0xaa
+	};
+	uint32_t fit_total, fit_size, fit_off, fit_crc;
+
+	if (kern_len < 0x1e0U || bw_memcmp(kern, magic, 16U) != 0)
+		return 0;
+	if (crc32_ieee(kern + 0x14U, 0x110U - 0x14U) != le32_r(kern + 0x110U)) {
+		bsnprintf(msg_buf, msg_sz, "ZTE 内核槽头部 CRC 校验失败");
+		return -1;
+	}
+	fit_total = le32_r(kern + 0x54U);
+	fit_size = le32_r(kern + 0x58U);
+	fit_off = le32_r(kern + 0x5cU);
+	fit_crc = le32_r(kern + 0x60U);
+	if (fit_off < 0x1e0U || fit_size < 64U || fit_off > kern_len ||
+	    fit_size > kern_len - fit_off || fit_total < fit_off + fit_size ||
+	    fit_total > kern_len) {
+		bsnprintf(msg_buf, msg_sz, "ZTE 内核槽头部范围无效");
+		return -1;
+	}
+	if (crc32_ieee(kern + fit_off, fit_size) != fit_crc) {
+		bsnprintf(msg_buf, msg_sz, "ZTE 内核槽 FIT CRC 校验失败");
+		return -1;
+	}
+	if (be32_r(kern + fit_off) != FDT_MAGIC) {
+		bsnprintf(msg_buf, msg_sz, "ZTE 内核槽内未找到 FIT 镜像");
+		return -1;
+	}
+	*fit_out = kern + fit_off;
+	*fit_len_out = (size_t)fit_size;
+	return 1;
+}
+
 static int build_ubi_from_sysupgrade(const uint8_t *tar, size_t tar_len,
 				     uint8_t *out_ubi, size_t *out_len,
 				     char *msg_buf, size_t msg_sz)
 {
 	const uint8_t *kern_ptr = NULL, *root_ptr = NULL;
-	size_t kern_len = 0, root_len = 0;
+	const uint8_t *fit_ptr = NULL;
+	size_t kern_len = 0, root_len = 0, fit_len = 0;
+	int unwrapped;
 	size_t pos = 0;
 	uint32_t k_pebs, r_pebs, total_pebs, peb_idx = 0, i;
 	uint32_t img_seq = UBI_DEFAULT_SEQ;
@@ -1134,12 +1278,25 @@ static int build_ubi_from_sysupgrade(const uint8_t *tar, size_t tar_len,
 		bsnprintf(msg_buf, msg_sz, "固件包缺少 kernel 或 root 内容");
 		return -1;
 	}
-	if (be32_r(kern_ptr) != FDT_MAGIC || bw_memcmp(root_ptr, "hsqs", 4) != 0) {
+	if (bw_memcmp(root_ptr, "hsqs", 4) != 0) {
+		bsnprintf(msg_buf, msg_sz, "内核 FIT 或 SquashFS 校验头部无效");
+		return -1;
+	}
+	fit_ptr = kern_ptr;
+	fit_len = kern_len;
+	unwrapped = zte_onu_unwrap_fit(kern_ptr, kern_len, &fit_ptr, &fit_len,
+				       msg_buf, msg_sz);
+	if (unwrapped < 0)
+		return -1;
+	if (unwrapped > 0)
+		bprintf("[BootWeb] Unwrapped ZTE 0x99999999 kernel slot: FIT %u bytes at +0x%x\n",
+			(unsigned)fit_len, (unsigned)(fit_ptr - kern_ptr));
+	if (be32_r(fit_ptr) != FDT_MAGIC) {
 		bsnprintf(msg_buf, msg_sz, "内核 FIT 或 SquashFS 校验头部无效");
 		return -1;
 	}
 
-	k_pebs = (uint32_t)((kern_len + UBI_LEB_SIZE - 1U) / UBI_LEB_SIZE);
+	k_pebs = (uint32_t)((fit_len + UBI_LEB_SIZE - 1U) / UBI_LEB_SIZE);
 	r_pebs = (uint32_t)((root_len + UBI_LEB_SIZE - 1U) / UBI_LEB_SIZE);
 	total_pebs = 2U + k_pebs + r_pebs;
 	if ((size_t)total_pebs * NAND_BLOCK_SIZE > SYNTH_UBI_MAX_SIZE) {
@@ -1169,13 +1326,13 @@ static int build_ubi_from_sysupgrade(const uint8_t *tar, size_t tar_len,
 	for (i = 0; i < k_pebs; i++) {
 		uint8_t *peb = out_ubi + (size_t)peb_idx * NAND_BLOCK_SIZE;
 		size_t off = (size_t)i * UBI_LEB_SIZE;
-		size_t cp = kern_len - off;
+		size_t cp = fit_len - off;
 		if (cp > UBI_LEB_SIZE)
 			cp = UBI_LEB_SIZE;
 		bw_memset(peb, 0xff, NAND_BLOCK_SIZE);
 		build_clean_ec_page(peb, 0, img_seq);
 		build_vid_page(peb + NAND_PAGE_SIZE, 0U, i);
-		bw_memcpy(peb + 2U * NAND_PAGE_SIZE, kern_ptr + off, cp);
+		bw_memcpy(peb + 2U * NAND_PAGE_SIZE, fit_ptr + off, cp);
 		peb_idx++;
 	}
 
@@ -1195,7 +1352,7 @@ static int build_ubi_from_sysupgrade(const uint8_t *tar, size_t tar_len,
 
 	*out_len = (size_t)total_pebs * NAND_BLOCK_SIZE;
 	bprintf("[BootWeb] Synthesized UBI from sysupgrade: kernel=%uB(%u), rootfs=%uB(%u), total=%u PEBs\n",
-		(unsigned)kern_len, k_pebs, (unsigned)root_len, r_pebs, total_pebs);
+		(unsigned)fit_len, k_pebs, (unsigned)root_len, r_pebs, total_pebs);
 	return 0;
 }
 
