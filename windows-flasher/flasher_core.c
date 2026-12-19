@@ -807,8 +807,10 @@ static int poll_bootweb_ready(const char *host, const struct flasher_callbacks *
 		}
 		sleep_ms(1200);
 	}
-	emit_log(cb, "等待 BootWeb 上线超时，请检查浏览器访问 http://%s/", host);
-	return -1;
+	emit_log(cb, "自动探测超时，但 BootWeb 引导已写入并通过校验，无需重新刷入。");
+	emit_log(cb, "提示：BootWeb 不提供 DHCP 服务。若电脑网口显示“未识别的网络”，请将网卡 IPv4 设为固定 IP 192.168.1.100、子网掩码 255.255.255.0、网关 192.168.1.1，再用浏览器打开 http://%s/ 。", host);
+	emit_prog(cb, 100, "BootWeb 已安装，请设置固定 IP 后访问网页台");
+	return 0;
 }
 
 int flasher_install_bootweb(const struct flasher_config *cfg,

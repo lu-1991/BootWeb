@@ -597,6 +597,7 @@ void sha1_sum(const void *data, size_t len, uint8_t out[20])
 		be32_w(out + i * 4U, state[i]);
 }
 
+#if !defined(SOC_SG350H)
 /* ---------- SPIFC + SPI-NAND ---------- */
 #define SPIFC_START		(SPIFC_BASE + 0x04U)
 #define SPIFC_ENABLE		(SPIFC_BASE + 0x08U)
@@ -735,6 +736,7 @@ static int spinand_load_page_to_cache(uint32_t page_idx, uint8_t *status_out)
 		return -1;
 	return spinand_wait_ready(status_out);
 }
+#endif
 
 static int g_allow_mtd_restore_write;
 
@@ -766,6 +768,350 @@ static int is_writable_block(uint32_t block)
 	return 0;
 }
 
+#if defined(SOC_SG350H)
+/* ---------- ZX279133 Denali parallel NAND (SG350H) ----------
+ * SG350H uses the ZXIC Denali NAND controller at 0x01000000 (register
+ * interface) with its command/data interface at 0x01080000.  The flash is a
+ * raw 8-bit parallel SLC NAND (Toshiba TC58BVG1S3HTA00: 2 KiB page + 64 B OOB,
+ * 128 KiB erase block), NOT SPI-NAND, so the SPIFC driver used on the other
+ * ZX279133 boards cannot talk to it.
+ *
+ * Controller setup mirrors the mainline Linux "denali" driver plus the ZXIC
+ * quirks (no DMA, hardware ECC fixup, ECC geometry 512 B step / 4-bit BCH /
+ * 8 ECC bytes per step, 2 OOB bytes skipped for the bad-block marker).  OEM
+ * U-Boot has already clocked and timed the controller, so the timing
+ * registers are left untouched and only geometry/ECC/commands are issued.
+ */
+#define DN_REG_BASE			0x01000000UL
+#define DN_HOST_BASE			0x01080000UL
+
+#define DN_REG_DEVICE_RESET		0x000U
+#define DN_REG_TRANSFER_SPARE		0x010U
+#define DN_REG_RB_PIN_ENABLED		0x060U
+#define DN_REG_CHIP_EN_DONT_CARE	0x0d0U
+#define DN_REG_ECC_ENABLE		0x0e0U
+#define DN_REG_GLOBAL_INT_EN		0x0f0U
+#define DN_REG_PAGES_PER_BLOCK		0x150U
+#define DN_REG_DEVICE_WIDTH		0x160U
+#define DN_REG_DEVICE_MAIN_SIZE		0x170U
+#define DN_REG_DEVICE_SPARE_SIZE	0x180U
+#define DN_REG_TWO_ROW_ADDR_CYCLES	0x190U
+#define DN_REG_ECC_CORRECTION		0x1b0U
+#define DN_REG_SPARE_AREA_SKIP		0x230U
+#define DN_REG_SPARE_AREA_MARKER	0x240U
+#define DN_REG_DEVICES_CONNECTED	0x250U
+#define DN_REG_WRITE_PROTECT		0x280U
+#define DN_REG_REVISION			0x370U
+#define DN_REG_FEATURES			0x3f0U
+#define DN_REG_INTR_STATUS(b)		(0x410U + (uint32_t)(b) * 0x50U)
+#define DN_REG_INTR_EN(b)		(0x420U + (uint32_t)(b) * 0x50U)
+#define DN_REG_CFG_DATA_BLOCK		0x6b0U
+#define DN_REG_CFG_LAST_DATA_BLOCK	0x6c0U
+#define DN_REG_CFG_NUM_DATA_BLOCKS	0x6d0U
+
+#define DN_INTR_ECC_UNCOR		(1U << 0)
+#define DN_INTR_TIME_OUT		(1U << 3)
+#define DN_INTR_PROGRAM_FAIL		(1U << 4)
+#define DN_INTR_ERASE_FAIL		(1U << 5)
+#define DN_INTR_PROGRAM_COMP		(1U << 7)
+#define DN_INTR_ERASE_COMP		(1U << 8)
+#define DN_INTR_LOCKED_BLK		(1U << 10)
+#define DN_INTR_INT_ACT			(1U << 12)
+#define DN_INTR_PAGE_XFER_INC		(1U << 15)
+#define DN_INTR_ERASED_PAGE		(1U << 16)
+
+#define DN_MAP01			(1U << 26)
+#define DN_MAP10			(2U << 26)
+#define DN_MAP11			(3U << 26)
+#define DN_MAP11_CMD			(DN_MAP11 | 0U)
+#define DN_MAP11_ADDR			(DN_MAP11 | 1U)
+#define DN_MAP11_DATA			(DN_MAP11 | 2U)
+#define DN_ERASE_CMD			0x01U
+
+#define DN_PAGE_SIZE			2048U
+#define DN_OOB_SIZE			64U
+#define DN_PAGES_PER_BLK		64U
+#define DN_ECC_STEPS			4U
+#define DN_ECC_STEP_SIZE		512U
+
+static uint8_t g_dn_indexed;
+static uint8_t g_dn_nbanks;
+static uint8_t g_dn_ready;
+
+static uint32_t dn_reg_r(uint32_t off)
+{
+	return mmio_r32(DN_REG_BASE + off);
+}
+
+static void dn_reg_w(uint32_t off, uint32_t val)
+{
+	mmio_w32(DN_REG_BASE + off, val);
+}
+
+static uint32_t dn_host_r(uint32_t addr)
+{
+	if (g_dn_indexed) {
+		mmio_w32(DN_HOST_BASE + 0x00U, addr);
+		return mmio_r32(DN_HOST_BASE + 0x10U);
+	}
+	return mmio_r32(DN_HOST_BASE + addr);
+}
+
+static void dn_host_w(uint32_t addr, uint32_t val)
+{
+	if (g_dn_indexed) {
+		mmio_w32(DN_HOST_BASE + 0x00U, addr);
+		mmio_w32(DN_HOST_BASE + 0x10U, val);
+	} else {
+		mmio_w32(DN_HOST_BASE + addr, val);
+	}
+}
+
+static void dn_clear_irq(void)
+{
+	dn_reg_w(DN_REG_INTR_STATUS(0U), 0xffffffffU);
+}
+
+static uint32_t dn_wait_irq(uint32_t mask)
+{
+	uint32_t i, st;
+
+	for (i = 0; i < 2000000U; i++) {
+		st = dn_reg_r(DN_REG_INTR_STATUS(0U));
+		if (st & mask)
+			return st;
+		udelay(1);
+	}
+	return 0;
+}
+
+static void dn_select(void)
+{
+	dn_reg_w(DN_REG_PAGES_PER_BLOCK, DN_PAGES_PER_BLK);
+	dn_reg_w(DN_REG_DEVICE_WIDTH, 0U);
+	dn_reg_w(DN_REG_DEVICE_MAIN_SIZE, DN_PAGE_SIZE);
+	dn_reg_w(DN_REG_DEVICE_SPARE_SIZE, DN_OOB_SIZE);
+	dn_reg_w(DN_REG_TWO_ROW_ADDR_CYCLES, 0U);	/* 3 row address cycles */
+	dn_reg_w(DN_REG_ECC_CORRECTION, (1U << 16) | 4U);	/* erase thr=1, 4-bit */
+	dn_reg_w(DN_REG_CFG_DATA_BLOCK, DN_ECC_STEP_SIZE);
+	dn_reg_w(DN_REG_CFG_LAST_DATA_BLOCK, DN_ECC_STEP_SIZE);
+	dn_reg_w(DN_REG_CFG_NUM_DATA_BLOCKS, DN_ECC_STEPS);
+}
+
+static void dn_cmd(uint8_t cmd)
+{
+	dn_host_w(DN_MAP11_CMD, cmd);
+}
+
+static void dn_addr(const uint8_t *a, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		dn_host_w(DN_MAP11_ADDR, a[i]);
+}
+
+static void dn_page_addr(uint32_t col, uint32_t page_idx)
+{
+	uint8_t a[5];
+
+	a[0] = (uint8_t)(col & 0xffU);
+	a[1] = (uint8_t)((col >> 8) & 0xffU);
+	a[2] = (uint8_t)(page_idx & 0xffU);
+	a[3] = (uint8_t)((page_idx >> 8) & 0xffU);
+	a[4] = (uint8_t)((page_idx >> 16) & 0xffU);
+	dn_addr(a, 5U);
+}
+
+int nand_init(uint8_t id_out[4])
+{
+	uint32_t features, rev, i;
+
+	features = dn_reg_r(DN_REG_FEATURES);
+	rev = dn_reg_r(DN_REG_REVISION);
+	rev = ((rev & 0xffU) << 8) | ((rev >> 8) & 0xffU);
+
+	g_dn_nbanks = (uint8_t)(1U << (features & 0x3U));
+	if (rev < 0x0501U)
+		g_dn_nbanks <<= 1;
+	if (g_dn_nbanks == 0U)
+		g_dn_nbanks = 1U;
+	g_dn_indexed = (features & (1U << 11)) ? 1U : 0U;
+
+	dn_reg_w(DN_REG_SPARE_AREA_SKIP, 2U);
+	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_reg_w(DN_REG_RB_PIN_ENABLED, (1U << g_dn_nbanks) - 1U);
+	dn_reg_w(DN_REG_CHIP_EN_DONT_CARE, 1U);
+	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_reg_w(DN_REG_SPARE_AREA_MARKER, 0xffffU);
+	dn_reg_w(DN_REG_WRITE_PROTECT, 1U);
+	dn_clear_irq();
+	for (i = 0; i < g_dn_nbanks; i++)
+		dn_reg_w(DN_REG_INTR_EN(i), 0U);
+	dn_reg_w(DN_REG_GLOBAL_INT_EN, 0U);
+
+	if (dn_reg_r(DN_REG_DEVICES_CONNECTED) == 0U)
+		dn_reg_w(DN_REG_DEVICES_CONNECTED, 1U);
+
+	dn_select();
+
+	bw_memset(id_out, 0, 4U);
+	dn_clear_irq();
+	dn_cmd(0x90U);
+	dn_host_w(DN_MAP11_ADDR, 0x00U);
+	for (i = 0; i < 4U; i++)
+		id_out[i] = (uint8_t)dn_host_r(DN_MAP11_DATA);
+
+	bprintf("[NAND] Denali parallel NAND: ID=%02x %02x %02x %02x rev=0x%04x feat=0x%08x banks=%u %s\n",
+		id_out[0], id_out[1], id_out[2], id_out[3],
+		(unsigned)rev, (unsigned)features, (unsigned)g_dn_nbanks,
+		g_dn_indexed ? "indexed" : "direct");
+
+	if (id_out[0] == 0xffU && id_out[1] == 0xffU) {
+		bprintf("[NAND] Denali: READ ID failed, NAND not usable\n");
+		g_dn_ready = 0U;
+		return -1;
+	}
+	g_dn_ready = 1U;
+	return 0;
+}
+
+int nand_block_is_bad(uint32_t block)
+{
+	uint8_t bbm = 0xffU;
+	uint32_t page_idx, st;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS)
+		return 1;
+	page_idx = block * DN_PAGES_PER_BLK;
+
+	dn_select();
+	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_clear_irq();
+	dn_cmd(0x00U);
+	dn_page_addr(DN_PAGE_SIZE, page_idx);
+	dn_cmd(0x30U);
+	st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_INT_ACT))
+		return 1;
+	bbm = (uint8_t)dn_host_r(DN_MAP11_DATA);
+	return bbm != 0xffU;
+}
+
+int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
+{
+	uint32_t page_idx, st, i, w, addr;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS || page >= DN_PAGES_PER_BLK)
+		return -1;
+	page_idx = block * DN_PAGES_PER_BLK + page;
+
+	dn_select();
+	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_clear_irq();
+
+	dn_cmd(0x00U);
+	dn_page_addr(0U, page_idx);
+	dn_cmd(0x30U);
+	st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_INT_ACT)) {
+		bprintf("[NAND] Denali read timeout blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+
+	dn_clear_irq();
+	addr = DN_MAP01 | page_idx;
+	for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+		w = dn_host_r(addr);
+		bw_memcpy(buf + i * 4U, &w, 4U);
+	}
+	st = dn_wait_irq(DN_INTR_PAGE_XFER_INC | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_PAGE_XFER_INC)) {
+		bprintf("[NAND] Denali PIO read timeout blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+	if (st & DN_INTR_ERASED_PAGE) {
+		bw_memset(buf, 0xff, DN_PAGE_SIZE);
+		return 0;
+	}
+	if (st & DN_INTR_ECC_UNCOR) {
+		bprintf("[NAND] Denali uncorrectable ECC blk=%u pg=%u\n", block, page);
+		return -1;
+	}
+	return 0;
+}
+
+int nand_erase_block(uint32_t block)
+{
+	uint32_t st, page_idx;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS)
+		return -1;
+	if (!is_writable_block(block)) {
+		bprintf("[NAND] REFUSE erase on protected blk=%u!\n", block);
+		return -1;
+	}
+
+	dn_select();
+	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_clear_irq();
+	page_idx = block * DN_PAGES_PER_BLK;
+	dn_host_w(DN_MAP10 | page_idx, DN_ERASE_CMD);
+	st = dn_wait_irq(DN_INTR_ERASE_COMP | DN_INTR_ERASE_FAIL |
+			 DN_INTR_LOCKED_BLK | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_ERASE_COMP) ||
+	    (st & (DN_INTR_ERASE_FAIL | DN_INTR_LOCKED_BLK | DN_INTR_TIME_OUT))) {
+		bprintf("[NAND] Denali erase failed blk=%u st=0x%08x\n",
+			block, (unsigned)st);
+		return -1;
+	}
+	return 0;
+}
+
+int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
+{
+	uint32_t page_idx, st, i, w, addr;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS || page >= DN_PAGES_PER_BLK)
+		return -1;
+	if (!is_writable_block(block)) {
+		bprintf("[NAND] REFUSE write on protected blk=%u pg=%u!\n", block, page);
+		return -1;
+	}
+	page_idx = block * DN_PAGES_PER_BLK + page;
+
+	dn_select();
+	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_clear_irq();
+
+	dn_cmd(0x80U);
+	dn_page_addr(0U, page_idx);
+
+	dn_clear_irq();
+	addr = DN_MAP01 | page_idx;
+	for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+		bw_memcpy(&w, buf + i * 4U, 4U);
+		dn_host_w(addr, w);
+	}
+	st = dn_wait_irq(DN_INTR_PROGRAM_COMP | DN_INTR_PROGRAM_FAIL | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_PROGRAM_COMP) ||
+	    (st & (DN_INTR_PROGRAM_FAIL | DN_INTR_TIME_OUT))) {
+		bprintf("[NAND] Denali program failed blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+
+	dn_clear_irq();
+	dn_cmd(0x10U);
+	(void)dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	return 0;
+}
+#else
 static uint8_t g_nand_mfr;
 static uint8_t g_nand_2plane;
 
@@ -941,6 +1287,7 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	}
 	return 0;
 }
+#endif
 
 #if defined(SOC_ZX279133) || defined(SOC_ZX279132)
 static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)

@@ -47,7 +47,7 @@ BootWeb/
 │   ├── start.S                 # 入口上下文保存、栈切换、BSS 清零、Cache/Timer 汇编原语
 │   ├── bootweb.ld              # 链接脚本（加载/运行基址 0x8f000000）
 │   ├── main.c                  # 引导控制、3 秒物理按键检测窗、FIT 加载跳转
-│   ├── hw.h / hw.c             # SPIFC SPI-NAND 驱动、GPIO/LED、UART0、CRC32/SHA-1、写保护白名单
+│   ├── hw.h / hw.c             # SPIFC SPI-NAND + Denali 并口 NAND 驱动、GPIO/LED、UART0、CRC32/SHA-1、写保护白名单
 │   ├── ubi_flash.c             # UBI 扫描/合成、重建 UBI、FIT-FDT 动态修补、BootWeb 自升级
 │   ├── eth_httpd.c             # PP/NP/Switch/MDIO 裸机网卡驱动 + ARP/ICMP/DHCP/TCP/HTTP 服务
 │   ├── eth_zx279132_hw.h       # ZX279132 (G7615 / HX5-FM1Pro) 交换机/MDIO/2.5G PHY 硬件初始化
@@ -234,9 +234,9 @@ make dist
 | `kernel1` (`mtd7`) | `0x01700000 .. 0x04700000` | 48 MiB | **严格只读**，保留原厂主系统不触碰，支持网页备份下载 |
 | 统一 OpenWrt UBI 区 (`mtd8~mtd11`) | `0x04700000 .. 0x10000000` | 185 MiB | 重建 UBI 前支持逐个下载 `kernel2`/`osgi1`/`osgi2`/`plugin_data` 备份；点击「重建 UBI」后整段管理为单一连续 UBI（自动跳过硬件坏块） |
 
-### 4. `ZX279133`（Star SG350H，256 MiB SPI-NAND）
+### 4. `ZX279133`（Star SG350H，256 MiB 并口 NAND）
 
-> SG350H 与 G7615AV5 同为 ZX279133 芯片，底层驱动（SPI-NAND / 以太网 / GPIO）完全复用，但**分区布局与 mtd 编号顺序不同**（遵循 U-Boot `mtdparts` 顺序，非物理地址顺序），且**无 Wi-Fi**。
+> SG350H 与 G7615AV5 同为 ZX279133 芯片，以太网 / GPIO 驱动直接复用，但**闪存不是 SPI-NAND，而是挂在 Denali 并口 NAND 控制器（0x01000000）上的 Toshiba TC58BVG1S3HTA00 8-bit SLC NAND**（2 KiB 页 + 64 B OOB、128 KiB 块、512 B 步长 4-bit BCH，2 字节 OOB 留给坏块标记），因此 `SOC_SG350H` 使用独立的 Denali 驱动；同时**分区布局与 mtd 编号顺序不同**（遵循 U-Boot `mtdparts` 顺序，非物理地址顺序），且**无 Wi-Fi**。
 
 | 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
 | --- | --- | --- | --- |

@@ -260,7 +260,10 @@ function Wait-BootWebReady([string]$HostIp) {
         }
         Start-Sleep -Milliseconds 1200
     }
-    throw "等待 BootWeb 上线超时，请手动尝试在浏览器打开 http://$HostIp/"
+    Write-Host ""
+    Write-Host "[提示] 自动探测超时，但 BootWeb 引导已写入并通过校验，无需重新刷入。" -ForegroundColor Yellow
+    Write-Host "[提示] BootWeb 不提供 DHCP 服务。若电脑网口显示“未识别的网络”，请把网卡 IPv4 设为固定 IP 192.168.1.100 / 子网掩码 255.255.255.0 / 网关 192.168.1.1，再用浏览器打开 http://$HostIp/ 。" -ForegroundColor Yellow
+    return
 }
 
 Write-Host "==============================================================" -ForegroundColor Cyan
