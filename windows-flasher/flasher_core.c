@@ -638,7 +638,17 @@ static int check_oem_mtd_table(const char *out, const char **detected_model,
 		       strstr(out, "mtd6: 00600000") != NULL && strstr(out, "\"middle\"") != NULL &&
 		       strstr(out, "mtd7: 02800000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
 		       strstr(out, "mtd8: 02800000") != NULL && strstr(out, "\"kernel2\"") != NULL;
+	int is_sg350h = strstr(out, "\"kernel0\"") != NULL &&
+			strstr(out, "\"GN25L95_datas\"") != NULL &&
+			strstr(out, "mtd7: 06000000") != NULL && strstr(out, "\"others\"") != NULL;
 
+	if (is_sg350h) {
+		if (detected_model)
+			*detected_model = "SG350H";
+		if (bw_asset)
+			*bw_asset = "bootweb-sg350h.uImage";
+		return 0;
+	}
 	if (is_g7615av5) {
 		if (detected_model)
 			*detected_model = (strstr(out, "G7611V2") || strstr(out, "vid=81")) ?
@@ -819,7 +829,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 
 	if (cfg->verify_only) {
 		emit_log(cb, "[干跑模式] 所有文件传输与 CRC32 校验 100%% 通过，正在清理临时文件...");
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			8000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		emit_prog(cb, 100, "协议传输与 CRC32 校验测试通过");
@@ -833,7 +843,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 		 bw_name);
 	if (tn_exec(&tn, cmd, 30000, out, sizeof(out), &rc, NULL, NULL) != 0 || rc != 0) {
 		emit_log(cb, "安装失败 (rc=%d):\n%s", rc, out);
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		return -1;
@@ -843,13 +853,13 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 	if (tn_exec(&tn, "/tmp/zx_bootweb_ctl status", 8000, out, sizeof(out), &rc, NULL, NULL) != 0 ||
 	    !strstr(out, "boot_mode: bootweb") || !strstr(out, "bootweb: installed")) {
 		emit_log(cb, "安装后状态校验异常:\n%s", out);
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		return -1;
 	}
 	emit_log(cb, "BootWeb 安装校验通过:\n%s", out);
-	tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+	tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 		5000, out, sizeof(out), &rc, NULL, NULL);
 
 	emit_prog(cb, 75, "正在重启设备进入 BootWeb 网页恢复控制台...");

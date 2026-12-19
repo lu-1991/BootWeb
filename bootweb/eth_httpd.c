@@ -1200,13 +1200,16 @@ static void dispatch_http_request(struct tcp_conn *c)
 				"\"kernel_bytes\":%u,"
 				"\"bad_blocks\":%u,"
 				"\"avg_ec\":%u,"
+				"\"first_restorable\":%u,"
+				"\"last_restorable\":%u,"
 				"\"parts\":[",
 				hw_get_model_name(),
 				BOOTWEB_VERSION,
 				ubi_ready ? "true" : "false",
 				fw_ok ? "true" : "false",
 				oem_k1_is_valid() ? "true" : "false",
-				kbytes, bad, avg_ec);
+				kbytes, bad, avg_ec,
+				(unsigned)FIRST_RESTORABLE_MTD_IDX, (unsigned)LAST_RESTORABLE_MTD_IDX);
 		if (pos < 0 || (size_t)pos >= sizeof(json_buf))
 			pos = (int)sizeof(json_buf) - 1;
 		for (p = 0U; p < cnt && (size_t)pos + 64U < sizeof(json_buf); p++) {

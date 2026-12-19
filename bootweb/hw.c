@@ -968,6 +968,72 @@ static const struct mtd_info_entry g_mtd_table_g7615av5[11] = {
 	{ "plugin_data",    0xcf00000U, 0x3100000U },
 };
 
+/* SG350H (ZX279133 Star) mtd table — order follows U-Boot mtdparts, which is
+ * NOT physical address order. Indices 7..12 (mtd8..mtd13) are inside the UBI
+ * rebuild range; mtd14 GN25L95_datas is deliberately kept outside UBI. */
+static const struct mtd_info_entry g_mtd_table_sg350h[14] = {
+	{ "boot",           0x0000000U, 0x0200000U }, /* mtd1 */
+	{ "parameter_tags", 0x04800000U, 0x0400000U }, /* mtd2 */
+	{ "kernel0",        0x0200000U, 0x2000000U }, /* mtd3 */
+	{ "middleware",     0x05400000U, 0x0400000U }, /* mtd4 */
+	{ "usercfg",        0x04c00000U, 0x0800000U }, /* mtd5 */
+	{ "kernel1",        0x02200000U, 0x2000000U }, /* mtd6 */
+	{ "others",         0x04200000U, 0x0600000U }, /* mtd7 — OEM tag @+0 kept; BootWeb image @+0x100000; state @ tail */
+	{ "wlan",           0x05800000U, 0x0400000U }, /* mtd8 — UBI start */
+	{ "phoneapp0",      0x05c00000U, 0x0200000U }, /* mtd9 */
+	{ "osgi0",          0x06000000U, 0x1e00000U }, /* mtd10 */
+	{ "plugin_data",    0x09c00000U, 0x6300000U }, /* mtd11 */
+	{ "osgi1",          0x07e00000U, 0x1e00000U }, /* mtd12 */
+	{ "phoneapp1",      0x05e00000U, 0x0200000U }, /* mtd13 */
+	{ "GN25L95_datas",  0x0ff00000U, 0x0100000U }, /* mtd14 — kept (PON phy data) */
+};
+
+int hw_is_sg350h(void)
+{
+	static int s_is_sg350h = -1;
+	static uint8_t pg[NAND_PAGE_SIZE];
+	struct zxbw_state st;
+	uint32_t blk;
+
+	if (s_is_sg350h >= 0)
+		return s_is_sg350h;
+
+	/* 1. Persisted board flag (set by installer) */
+	if (zxbw_load_state(&st) == 0) {
+		uint8_t bf = st.reserved0 & ZXBW_BOARD_MASK;
+		if (bf == ZXBW_BOARD_SG350H) {
+			s_is_sg350h = 1;
+			return 1;
+		}
+		if (bf == ZXBW_BOARD_G7615AV5 || bf == ZXBW_BOARD_G7611V2) {
+			s_is_sg350h = 0;
+			return 0;
+		}
+	}
+
+	/* 2. Detect OEM kernel1 header "ZXIC 133G_STAR" @ blk272+0x90 */
+	for (blk = KERNEL1_START_BLK; blk < KERNEL1_START_BLK + 8U; blk++) {
+		if (nand_block_is_bad(blk))
+			continue;
+		if (nand_read_page(blk, 0, pg) == 0 &&
+		    le32_r(pg + 0) == 0x99999999U &&
+		    le32_r(pg + 4) == 0x44444444U &&
+		    le32_r(pg + 8) == 0x55555555U &&
+		    le32_r(pg + 12) == 0xaaaaaaaaU) {
+			if (buf_contains_str(pg + 0x90U, 0x40U, "133G_STAR")) {
+				s_is_sg350h = 1;
+				return 1;
+			}
+			s_is_sg350h = 0;
+			return 0;
+		}
+		break;
+	}
+
+	s_is_sg350h = 0;
+	return 0;
+}
+
 int hw_is_f7610m0(void)
 {
 	return 0;
@@ -987,6 +1053,12 @@ int hw_is_g7611v2(void)
 
 	if (s_is_g7611v2 >= 0)
 		return s_is_g7611v2;
+
+	/* SG350H shares the ZX279133 SoC but is not a G7611V2 — never mis-detect */
+	if (hw_is_sg350h()) {
+		s_is_g7611v2 = 0;
+		return 0;
+	}
 
 	/* 1. Persisted board flag in zxbw_state */
 	if (zxbw_load_state(&st) == 0) {
@@ -1048,11 +1120,18 @@ int hw_is_g7611v2(void)
 
 const char *hw_get_model_name(void)
 {
+	if (hw_is_sg350h())
+		return "Star SG350H (256MB)";
 	return hw_is_g7611v2() ? "ZXHN G7611V2 (256MB)" : "ZXHN G7615AV5 (256MB)";
 }
 
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
+	if (hw_is_sg350h()) {
+		if (count)
+			*count = 14U;
+		return g_mtd_table_sg350h;
+	}
 	if (count)
 		*count = 11U;
 	return g_mtd_table_g7615av5;

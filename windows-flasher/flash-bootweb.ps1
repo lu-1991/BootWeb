@@ -345,10 +345,11 @@ $isU = ($mtd.Output -match 'mtd1: 000e0000.*"u-boot"') -and ($mtd.Output -match 
 $isM0 = ($mtd.Output -match 'mtd1: 000e0000.*"u-boot"') -and ($mtd.Output -match 'mtd6: 00100000.*"middle"') -and ($mtd.Output -match 'mtd7: 02300000.*"kernel1"') -and ($mtd.Output -match 'mtd8: 02300000.*"kernel2"')
 $isG7615Av5 = ($mtd.Output -match 'mtd1: 00300000.*"u-boot"') -and ($mtd.Output -match 'mtd6: 00600000.*"middle"') -and ($mtd.Output -match 'mtd7: 03000000.*"kernel1"') -and ($mtd.Output -match 'mtd8: 03000000.*"kernel2"')
 $isG7615 = ($mtd.Output -match 'mtd1: 00300000.*"u-boot"') -and ($mtd.Output -match 'mtd6: 00600000.*"middle"') -and ($mtd.Output -match 'mtd7: 02800000.*"kernel1"') -and ($mtd.Output -match 'mtd8: 02800000.*"kernel2"')
-if (-not ($isU -or $isM0 -or $isG7615 -or $isG7615Av5)) {
-    $tn.Close(); throw "安全校验失败：/proc/mtd 与 F7610 / F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 预期不符！`n$($mtd.Output)"
+$isSG350H = ($mtd.Output -match '"kernel0"') -and ($mtd.Output -match '"GN25L95_datas"') -and ($mtd.Output -match 'mtd7: 06000000.*"others"')
+if (-not ($isU -or $isM0 -or $isG7615 -or $isG7615Av5 -or $isSG350H)) {
+    $tn.Close(); throw "安全校验失败：/proc/mtd 与 F7610 / F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 / SG350H 预期不符！`n$($mtd.Output)"
 }
-$bwName = if ($isG7615Av5) { "bootweb-133.uImage" } elseif ($isG7615) { "bootweb-g7615.uImage" } else { "bootweb.uImage" }
+$bwName = if ($isSG350H) { "bootweb-sg350h.uImage" } elseif ($isG7615Av5) { "bootweb-133.uImage" } elseif ($isG7615) { "bootweb-g7615.uImage" } else { "bootweb.uImage" }
 Write-Host "[1/3] 注入高速接收器 zx_recv..."
 $null = $tn.Exec("rm -f /tmp/zx_recv /upgtempfile/zx_recv && : > /tmp/zx_recv", 5000)
 for ($off = 0; $off -lt $RecvBytes.Length; $off += 96) {

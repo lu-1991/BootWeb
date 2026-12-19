@@ -18,7 +18,9 @@
 #define FDT_END			9U
 
 #define UBI_PART_FRONT_BLKS	MTD8_K2_NR_BLKS
-#if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+#define UBI_PART_MIN_GOOD	1240U	/* 1336 blocks total (167 MiB), leaves margin */
+#elif defined(SOC_ZX279133)
 #define UBI_PART_MIN_GOOD	1380U
 #elif defined(SOC_ZX279132)
 #define UBI_PART_MIN_GOOD	1440U
@@ -83,8 +85,12 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 	st.magic = ZXBW_STATE_MAGIC;
 	st.version = ZXBW_STATE_VERSION;
 #if defined(SOC_ZX279133)
-	if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U)
-		st.reserved0 |= hw_is_g7611v2() ? ZXBW_BOARD_G7611V2 : ZXBW_BOARD_G7615AV5;
+	if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U) {
+		if (hw_is_sg350h())
+			st.reserved0 |= ZXBW_BOARD_SG350H;
+		else
+			st.reserved0 |= hw_is_g7611v2() ? ZXBW_BOARD_G7611V2 : ZXBW_BOARD_G7615AV5;
+	}
 #endif
 	st.crc32 = crc32_ieee(&st, offsetof(struct zxbw_state, crc32));
 
@@ -246,7 +252,8 @@ void zxbw_get_identity(uint8_t mac[6], char sn[32])
 			bw_strlcpy(sn, ptag_sn, 32);
 		} else {
 #if defined(SOC_ZX279133)
-			bw_strlcpy(sn, hw_is_g7611v2() ? "G7611V2" : "G7615AV5", 32);
+			bw_strlcpy(sn, hw_is_sg350h() ? "SG350H" :
+			           (hw_is_g7611v2() ? "G7611V2" : "G7615AV5"), 32);
 #elif defined(SOC_ZX279132)
 			bw_strlcpy(sn, hw_is_hx5_fm1pro() ? "HX5-FM1Pro" : "G7615", 32);
 #else
@@ -663,7 +670,10 @@ static int fdt_next_token(const uint8_t *dtb, uint32_t struct_end, uint32_t stri
 
 static int is_legacy_merged_part(const char *name)
 {
-#if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+	/* SG350H ships a per-model FIT/DTB; do not rewrite its partitions. */
+	return 0;
+#elif defined(SOC_ZX279133)
 	return (bw_strcmp(name, "partition@7700000") == 0 ||
 		bw_strcmp(name, "partition@a300000") == 0 ||
 		bw_strcmp(name, "partition@cf00000") == 0);
@@ -689,6 +699,11 @@ static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 
 	if (dtb_len < 40U || be32_r(dtb) != FDT_MAGIC)
 		return 0;
+#if defined(SOC_SG350H)
+	/* SG350H FIT/DTB is model-specific and already matches its UBI layout;
+	 * leave it untouched to avoid corrupting the vendor kernel. */
+	return 0;
+#endif
 	totalsize = be32_r(dtb + 4U);
 	struct_off = be32_r(dtb + 8U);
 	strings_off = be32_r(dtb + 12U);
@@ -1513,14 +1528,22 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 	return 0;
 }
 
-static uint8_t s_env_buf[NAND_BLOCK_SIZE];
-static uint8_t s_env_new[NAND_BLOCK_SIZE];
+static uint8_t s_env_buf[ENV_REGION_SIZE];
+static uint8_t s_env_new[ENV_REGION_SIZE];
 
 #if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+/* SG350H: BootWeb uImage lives in "others" @ 0x4300000 (mtd7, +1MiB skips OEM tag) */
+static const char BOOTWEB_BOOTCMD_KV[] =
+	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x4300000 0x40000; "
+	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+#else
 static const char BOOTWEB_BOOTCMD_KV[] =
 	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1100000 0x40000; "
 	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+#endif
 
+#if !defined(SOC_SG350H)
 static const char G7615AV5_OEM_BOOTARGS_KV[] =
 	"bootargs=console=ttyAMA0,115200n8 patch=9ff70000 earlyprintk=pl011,0x10d0d000 "
 	"swiotlb=128 vid=104 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M;";
@@ -1528,9 +1551,19 @@ static const char G7615AV5_OEM_BOOTARGS_KV[] =
 static const char G7611V2_OEM_BOOTARGS_KV[] =
 	"bootargs=console=ttyAMA0,115200n8 patch=9ff70000 earlyprintk=pl011,0x10d0d000 "
 	"swiotlb=128 vid=81 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M;";
+#endif
+
+/* SG350H OEM bootargs: rdinit initramfs style, no vid/root= (from factory env) */
+static const char SG350H_OEM_BOOTARGS_KV[] =
+	"bootargs=console=ttyAMA0,115200n8 rdinit=/sbin/init ";
 
 static const char *get_oem_bootargs_kv(uint32_t *len_out)
 {
+#if defined(SOC_SG350H)
+	if (len_out)
+		*len_out = (uint32_t)(sizeof(SG350H_OEM_BOOTARGS_KV) - 1U);
+	return SG350H_OEM_BOOTARGS_KV;
+#else
 	if (hw_is_g7611v2()) {
 		if (len_out)
 			*len_out = (uint32_t)(sizeof(G7611V2_OEM_BOOTARGS_KV) - 1U);
@@ -1539,16 +1572,22 @@ static const char *get_oem_bootargs_kv(uint32_t *len_out)
 	if (len_out)
 		*len_out = (uint32_t)(sizeof(G7615AV5_OEM_BOOTARGS_KV) - 1U);
 	return G7615AV5_OEM_BOOTARGS_KV;
+#endif
 }
 
 static const char *get_oem_bootcmd_fallback(void)
 {
+#if defined(SOC_SG350H)
+	/* Factory SG350H bootcmd is "zxboot"; preserve initramfs bootargs */
+	return "setenv bootargs console=ttyAMA0,115200n8 rdinit=/sbin/init; zxboot";
+#else
 	if (hw_is_g7611v2()) {
 		return "setenv bootargs console=ttyAMA0,115200n8 patch=9ff70000 earlyprintk=pl011,0x10d0d000 "
 		       "swiotlb=128 vid=81 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M; zxboot";
 	}
 	return "setenv bootargs console=ttyAMA0,115200n8 patch=9ff70000 earlyprintk=pl011,0x10d0d000 "
 	       "swiotlb=128 vid=104 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M; zxboot";
+#endif
 }
 #elif defined(SOC_ZX279132)
 static const char BOOTWEB_BOOTCMD_KV[] =
@@ -1600,7 +1639,7 @@ static int env_append_pair(uint8_t *buf, uint32_t *dst_off,
 			   const char *prefix, uint32_t plen,
 			   const char *val, uint32_t vlen)
 {
-	if (*dst_off + plen + vlen + 2U > NAND_BLOCK_SIZE)
+	if (*dst_off + plen + vlen + 2U > ENV_REGION_SIZE)
 		return -1;
 	if (plen > 0U) {
 		bw_memcpy(buf + *dst_off, prefix, plen);
@@ -1619,9 +1658,56 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
 	uint32_t npages, p;
+#ifdef SOC_SG350H
+	uint32_t b, q, written = 0;
+#endif
 
 	env_buf[used_len++] = 0;
-	le32_w(env_buf, crc32_ieee(env_buf + 4, NAND_BLOCK_SIZE - 4U));
+	le32_w(env_buf, crc32_ieee(env_buf + 4, ENV_CRC_LEN));
+
+#ifdef SOC_SG350H
+	/* SG350H: single-copy env is the full 512 KiB (blk12..15) and U-Boot
+	 * reads it with nand_read_skip_bad. All four blocks in the env window
+	 * must be good: a bad one would make U-Boot read into kernel0 and fail
+	 * CRC. Write every block (zero-filled tail), verify each page. */
+	npages = ENV_PAGES;
+	for (b = 0; b < ENV_REGION_BLOCKS; b++) {
+		uint32_t blk = env_blk + b;
+		if (blk >= env_blk + MTD1_ENV_NR_BLKS || nand_block_is_bad(blk)) {
+			if (msg_buf != NULL)
+				bsnprintf(msg_buf, msg_sz,
+					  "U-Boot 环境变量块 %u 损坏（单副本需要全部 %u 块完好）",
+					  blk, ENV_REGION_BLOCKS);
+			return -1;
+		}
+		if (nand_erase_block(blk) != 0) {
+			if (msg_buf != NULL)
+				bsnprintf(msg_buf, msg_sz, "擦除 U-Boot 环境变量块 %u 失败", blk);
+			return -1;
+		}
+		for (q = 0; q < NAND_PAGES_PER_BLK; q++) {
+			if (nand_write_page(blk, q,
+			    env_buf + (written + q) * NAND_PAGE_SIZE) != 0) {
+				if (msg_buf != NULL)
+					bsnprintf(msg_buf, msg_sz,
+						  "写入 U-Boot 环境变量失败 (%u:%u)", blk, q);
+				return -1;
+			}
+		}
+		for (q = 0; q < NAND_PAGES_PER_BLK; q++) {
+			if (nand_read_page(blk, q, pg) != 0 ||
+			    bw_memcmp(pg, env_buf + (written + q) * NAND_PAGE_SIZE,
+				      NAND_PAGE_SIZE) != 0) {
+				if (msg_buf != NULL)
+					bsnprintf(msg_buf, msg_sz,
+						  "校验 U-Boot 环境变量失败 (%u:%u)", blk, q);
+				return -1;
+			}
+		}
+		written += NAND_PAGES_PER_BLK;
+	}
+	return (int)npages;
+#else
 	npages = (used_len + NAND_PAGE_SIZE - 1U) / NAND_PAGE_SIZE;
 
 	if (nand_erase_block(env_blk) != 0) {
@@ -1655,6 +1741,7 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
 		}
 	}
 	return (int)npages;
+#endif
 }
 
 static int verify_oem_part_on_flash(uint32_t start_blk)
@@ -1749,6 +1836,9 @@ int uboot_env_ensure_order(void)
 	uint32_t ent_off[128], ent_len[128];
 	int n = 0, flags_idx = -1, bootcmd_idx = -1, orig_idx = -1, i;
 	int need_bootcmd, need_orig, need_order, npages;
+#ifdef SOC_SG350H
+	uint32_t b;
+#endif
 	const char *orig_val = get_oem_bootcmd_fallback();
 	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
 	const uint32_t bcmd_kv_len = (uint32_t)(sizeof(BOOTWEB_BOOTCMD_KV) - 1U);
@@ -1769,6 +1859,24 @@ int uboot_env_ensure_order(void)
 		return -1;
 	}
 
+#ifdef SOC_SG350H
+	/* single-copy env spans ENV_REGION_BLOCKS consecutive good blocks */
+	for (b = 0; b < ENV_REGION_BLOCKS; b++) {
+		uint32_t blk = env_blk + b;
+		if (blk >= env_blk + MTD1_ENV_NR_BLKS || nand_block_is_bad(blk)) {
+			bprintf("[BootWeb] warn: U-Boot env block %u bad/missing\n", blk);
+			return -1;
+		}
+		for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
+			if (nand_read_page(blk, p,
+			    s_env_buf + (b * NAND_PAGES_PER_BLK + p) * NAND_PAGE_SIZE) != 0) {
+				bprintf("[BootWeb] warn: failed reading U-Boot env blk=%u pg=%u\n",
+					blk, p);
+				return -1;
+			}
+		}
+	}
+#else
 	for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
 		if (nand_read_page(env_blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0) {
 			bprintf("[BootWeb] warn: failed reading U-Boot env blk=%u pg=%u\n",
@@ -1776,9 +1884,10 @@ int uboot_env_ensure_order(void)
 			return -1;
 		}
 	}
+#endif
 
 	stored_crc = le32_r(s_env_buf);
-	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
+	calc_crc = crc32_ieee(s_env_buf + 4, ENV_CRC_LEN);
 	if (stored_crc != calc_crc) {
 		bprintf("[BootWeb] warn: U-Boot env CRC mismatch (0x%08x != 0x%08x)\n",
 			stored_crc, calc_crc);
@@ -1786,13 +1895,13 @@ int uboot_env_ensure_order(void)
 	}
 
 	off = 4;
-	while (off < NAND_BLOCK_SIZE && s_env_buf[off] != 0U &&
+	while (off < ENV_REGION_SIZE && s_env_buf[off] != 0U &&
 	       s_env_buf[off] != 0xffU && n < 128) {
 		uint32_t end = off;
 		const char *kv;
-		while (end < NAND_BLOCK_SIZE && s_env_buf[end] != 0U)
+		while (end < ENV_REGION_SIZE && s_env_buf[end] != 0U)
 			end++;
-		if (end >= NAND_BLOCK_SIZE) {
+		if (end >= ENV_REGION_SIZE) {
 			bprintf("[BootWeb] warn: unterminated U-Boot env entry\n");
 			return -1;
 		}
@@ -1837,6 +1946,14 @@ int uboot_env_ensure_order(void)
 				  BOOTWEB_BOOTCMD_KV, bcmd_kv_len) != 0);
 	need_orig = (orig_idx < 0) || (ent_len[orig_idx] <= 13U);
 #ifdef SOC_ZX279133
+#if defined(SOC_SG350H)
+	/* SG350H OEM bootcmd is "zxboot" (no vid/setenv bootargs). Accept it as-is. */
+	if (!mem_contains(orig_val, orig_val_len, "zxboot")) {
+		orig_val = get_oem_bootcmd_fallback();
+		orig_val_len = (uint32_t)bw_strlen(orig_val);
+		need_orig = 1;
+	}
+#else
 	if (!mem_contains(orig_val, orig_val_len, "setenv bootargs") ||
 	    mem_contains(orig_val, orig_val_len, "mtdblock13") ||
 	    !mem_contains(orig_val, orig_val_len, hw_is_g7611v2() ? "vid=81" : "vid=104")) {
@@ -1844,6 +1961,7 @@ int uboot_env_ensure_order(void)
 		orig_val_len = (uint32_t)bw_strlen(orig_val);
 		need_orig = 1;
 	}
+#endif
 	if (flags_idx < 0)
 		need_order = 1;
 	else
@@ -1859,7 +1977,7 @@ int uboot_env_ensure_order(void)
 	if (!need_bootcmd && !need_orig && !need_order)
 		return 0;
 
-	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
+	bw_memset(s_env_new, ENV_FILL_BYTE, ENV_REGION_SIZE);
 	dst_off = 4;
 	for (i = 0; i < n; i++) {
 		if (i == flags_idx || i == bootcmd_idx || i == orig_idx)
@@ -1980,6 +2098,9 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 	uint32_t stored_crc, calc_crc;
 	uint32_t ent_off[128], ent_len[128];
 	int n = 0, i, wrote_bootcmd = 0, npages;
+#ifdef SOC_SG350H
+	uint32_t b;
+#endif
 	const char *orig_val = get_oem_bootcmd_fallback();
 	uint32_t orig_val_len = (uint32_t)bw_strlen(orig_val);
 #ifdef SOC_ZX279132
@@ -2000,27 +2121,44 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		return -1;
 	}
 
+#ifdef SOC_SG350H
+	for (b = 0; b < ENV_REGION_BLOCKS; b++) {
+		uint32_t blk = env_blk + b;
+		if (blk >= env_blk + MTD1_ENV_NR_BLKS || nand_block_is_bad(blk)) {
+			bsnprintf(msg_buf, msg_sz, "U-Boot 环境变量块 %u 损坏/缺失", blk);
+			return -1;
+		}
+		for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
+			if (nand_read_page(blk, p,
+			    s_env_buf + (b * NAND_PAGES_PER_BLK + p) * NAND_PAGE_SIZE) != 0) {
+				bsnprintf(msg_buf, msg_sz, "读取 U-Boot 环境变量失败 (%u:%u)", blk, p);
+				return -1;
+			}
+		}
+	}
+#else
 	for (p = 0; p < NAND_PAGES_PER_BLK; p++) {
 		if (nand_read_page(env_blk, p, s_env_buf + p * NAND_PAGE_SIZE) != 0) {
 			bsnprintf(msg_buf, msg_sz, "读取 U-Boot 环境变量失败 (%u:%u)", env_blk, p);
 			return -1;
 		}
 	}
+#endif
 
 	stored_crc = le32_r(s_env_buf);
-	calc_crc = crc32_ieee(s_env_buf + 4, NAND_BLOCK_SIZE - 4U);
+	calc_crc = crc32_ieee(s_env_buf + 4, ENV_CRC_LEN);
 	if (stored_crc != calc_crc) {
 		bsnprintf(msg_buf, msg_sz, "U-Boot 环境变量区 CRC 校验异常，已中止修改");
 		return -1;
 	}
 
 	off = 4;
-	while (off < NAND_BLOCK_SIZE && s_env_buf[off] != 0U &&
+	while (off < ENV_REGION_SIZE && s_env_buf[off] != 0U &&
 	       s_env_buf[off] != 0xffU && n < 128) {
 		uint32_t end = off;
-		while (end < NAND_BLOCK_SIZE && s_env_buf[end] != 0U)
+		while (end < ENV_REGION_SIZE && s_env_buf[end] != 0U)
 			end++;
-		if (end >= NAND_BLOCK_SIZE) {
+		if (end >= ENV_REGION_SIZE) {
 			bsnprintf(msg_buf, msg_sz, "U-Boot 环境变量区格式异常");
 			return -1;
 		}
@@ -2042,7 +2180,7 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 	(void)orig_norm;
 #endif
 
-	bw_memset(s_env_new, 0xff, NAND_BLOCK_SIZE);
+	bw_memset(s_env_new, ENV_FILL_BYTE, ENV_REGION_SIZE);
 	dst_off = 4;
 	for (i = 0; i < n; i++) {
 		const char *kv = (const char *)&s_env_buf[ent_off[i]];

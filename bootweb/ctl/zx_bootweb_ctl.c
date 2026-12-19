@@ -50,11 +50,17 @@
 #define ZXBW_BOARD_HX5_FM1PRO	0x40U
 #define ZXBW_BOARD_G7615AV5	0x50U
 #define ZXBW_BOARD_G7611V2	0x60U
+#define ZXBW_BOARD_SG350H	0x70U
+
+/* SG350H: BootWeb image + state in "others" (mtd7, 6 MiB); U-Boot env @ boot+0x180000 */
+#define MTD_OTHERS_SIZE_SG350H	0x600000U
+#define MTD1_ENV_OFF_SG350H	0x180000U
 
 #ifndef PONWRT_FIRMWARE
 static int is_zx279133_board(uint8_t flag)
 {
-	return flag == ZXBW_BOARD_G7615AV5 || flag == ZXBW_BOARD_G7611V2;
+	return flag == ZXBW_BOARD_G7615AV5 || flag == ZXBW_BOARD_G7611V2 ||
+	       flag == ZXBW_BOARD_SG350H;
 }
 #endif
 
@@ -63,6 +69,7 @@ struct board_cfg {
 	uint32_t    mtd1_size;
 	uint32_t    mtd1_env_off;
 	uint32_t    mtd6_size;
+	uint32_t    img_off;   /* offset within mtd6 for BootWeb image (SG350H: 1 MiB to skip OEM tag) */
 	const char *ih_name;
 	const char *bootcmd_val;
 	const char *oem_bootcmd_fallback;
@@ -286,6 +293,43 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 	int m1 = -1, m6 = -1, m7 = -1, m8 = -1;
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
 	int is_middle = 0;
+
+	/* --- SG350H (ZX279133 Star): has kernel0, no kernel2; BootWeb -> "others" --- */
+	{
+		int mo = -1, mk0 = -1;
+		uint32_t so = 0, sk0 = 0;
+		if (find_mtd_info("kernel0", &mk0, &sk0) == 0 &&
+		    find_mtd_info("others", &mo, &so) == 0) {
+			int mb = -1;
+			uint32_t sb = 0;
+			if (find_mtd_info("boot", &mb, &sb) != 0) {
+				/* newer kernels may label it "u-boot" */
+				mb = -1;
+				if (find_mtd_info("u-boot", &mb, &sb) != 0)
+					mb = -1;
+			}
+			if (so == MTD_OTHERS_SIZE_SG350H) {
+				memset(cfg, 0, sizeof(*cfg));
+				cfg->board_flag = ZXBW_BOARD_SG350H;
+				cfg->mtd1_size = sb ? sb : MTD1_SIZE_132;
+				cfg->mtd1_env_off = MTD1_ENV_OFF_SG350H;
+				cfg->mtd6_size = so;
+				cfg->img_off = 0x100000U; /* skip OEM tag @ others+0 (ZYXIDModelInfo) */
+				cfg->ih_name = "SG350H BootWeb";
+				cfg->bootcmd_val =
+					"mw.l 0x8c000000 0; nand read 0x8e000000 0x4300000 0x40000; "
+					"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+				cfg->oem_bootcmd_fallback =
+					"setenv bootargs console=ttyAMA0,115200n8 rdinit=/sbin/init; zxboot";
+				if (mb >= 0) {
+					*mtd1_idx = mb;
+					*mtd6_idx = mo; /* BootWeb goes into "others" */
+					*mtd8_idx = -1; /* no kernel2 partition */
+					return 0;
+				}
+			}
+		}
+	}
 
 	if (find_mtd_info("u-boot", &m1, &s1) != 0 ||
 	    (s1 != MTD1_SIZE_131 && s1 != MTD1_SIZE_132)) {
@@ -643,7 +687,7 @@ static int check_bootweb_installed(int mtd6_idx, const struct board_cfg *cfg)
 	fd = open(dev, O_RDONLY);
 	if (fd < 0)
 		return 0;
-	for (uint32_t off = 0; off < cfg->mtd6_size / 2U; off += MTD_BLOCK_SIZE) {
+	for (uint32_t off = cfg->img_off; off < cfg->mtd6_size / 2U; off += MTD_BLOCK_SIZE) {
 		if (is_bad_block(fd, off))
 			continue;
 		if (read_exact(fd, (off_t)off, hdr, sizeof(hdr)) == 0 &&
@@ -904,7 +948,7 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	}
 
 	size_t left = padded_len, img_off = 0;
-	uint32_t cur_blk_off = 0;
+	uint32_t cur_blk_off = cfg->img_off;
 	while (left > 0 && cur_blk_off < cfg->mtd6_size / 2U) {
 		if (is_bad_block(fd6, cur_blk_off)) {
 			cur_blk_off += MTD_BLOCK_SIZE;
