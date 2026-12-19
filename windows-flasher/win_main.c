@@ -26,6 +26,7 @@
 #define IDC_PROGRESS     108
 #define IDC_STATIC_STAGE 109
 #define IDC_EDIT_LOG     110
+#define IDC_EDIT_SUPASS  111
 
 #define WM_APP_LOG       (WM_APP + 1)
 #define WM_APP_PROGRESS  (WM_APP + 2)
@@ -49,7 +50,7 @@ struct prog_payload {
 };
 
 static HWND g_hwnd;
-static HWND g_hIp, g_hPort, g_hUser, g_hPass;
+static HWND g_hIp, g_hPort, g_hUser, g_hPass, g_hSuPass;
 static HWND g_hCheck, g_hInstall, g_hBootweb;
 static HWND g_hProg, g_hStage, g_hLog;
 static HFONT g_hFont;
@@ -156,6 +157,9 @@ static void read_config_from_ui(struct flasher_config *cfg)
 
 	GetWindowTextW(g_hPass, wbuf, 64);
 	wide_to_utf8(wbuf, cfg->pass, sizeof(cfg->pass));
+
+	GetWindowTextW(g_hSuPass, wbuf, 64);
+	wide_to_utf8(wbuf, cfg->su_pass, sizeof(cfg->su_pass));
 }
 
 static void start_action(enum worker_action act)
@@ -177,7 +181,7 @@ static void start_action(enum worker_action act)
 		if (MessageBoxW(
 			g_hwnd,
 			L"确认将网页版 U-Boot (BootWeb) 刷入当前设备吗？\n\n"
-			L"• 仅写入空闲分区 mtd6 并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
+			L"• 仅写入空闲分区（其他机型 mtd6 / SG350H 为 others 分区）并配置 U-Boot 引导项，原厂分区与 U-Boot 代码主体保持不动。\n"
 			L"• 本工具不直接刷写系统固件；刷入完成后约 20~25 秒自动进入 BootWeb 网页台。\n"
 			L"• 届时可在浏览器中自行选择 OpenWrt 固件上传刷入，刷写期间切勿断电。",
 			L"确认刷入网页版 U-Boot (BootWeb)",
@@ -229,19 +233,23 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		mk_ctrl(L"STATIC", L"密码：", 0, 560, 20, 46, 22, 0);
 		g_hPass = mk_ctrl(L"EDIT", L"Zte521", WS_BORDER | ES_AUTOHSCROLL, 608, 17, 92, 24, IDC_EDIT_PASS);
 
-		g_hCheck = mk_ctrl(L"BUTTON", L"检测设备状态", BS_PUSHBUTTON, 18, 56, 170, 34, IDC_BTN_CHECK);
-		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 56, 280, 34, IDC_BTN_INSTALL);
-		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 56, 196, 34, IDC_BTN_BOOTWEB);
+		mk_ctrl(L"STATIC", L"su 密码：", 0, 18, 50, 70, 22, 0);
+		g_hSuPass = mk_ctrl(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 90, 47, 130, 24, IDC_EDIT_SUPASS);
+		mk_ctrl(L"STATIC", L"（仅 SG350H 等需 su 提权的机型填写，其余留空）", 0, 232, 50, 340, 22, 0);
 
-		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 102, 682, 20, IDC_STATIC_STAGE);
+		g_hCheck = mk_ctrl(L"BUTTON", L"检测设备状态", BS_PUSHBUTTON, 18, 80, 170, 34, IDC_BTN_CHECK);
+		g_hInstall = mk_ctrl(L"BUTTON", L"一键刷入 BootWeb 引导", BS_DEFPUSHBUTTON, 206, 80, 280, 34, IDC_BTN_INSTALL);
+		g_hBootweb = mk_ctrl(L"BUTTON", L"原厂重启进 BootWeb", BS_PUSHBUTTON, 504, 80, 196, 34, IDC_BTN_BOOTWEB);
+
+		g_hStage = mk_ctrl(L"STATIC", L"就绪：请先用网线直连已开启 Telnet 的设备。", 0, 18, 124, 682, 20, IDC_STATIC_STAGE);
 		g_hProg = CreateWindowExW(0, PROGRESS_CLASSW, NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-					  18, 126, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
+					  18, 146, 682, 20, hwnd, (HMENU)IDC_PROGRESS,
 					  GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
 		g_hLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
 					 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-					 18, 158, 682, 264, hwnd, (HMENU)IDC_EDIT_LOG,
+					 18, 178, 682, 248, hwnd, (HMENU)IDC_EDIT_LOG,
 					 GetModuleHandleW(NULL), NULL);
 		SendMessageW(g_hLog, WM_SETFONT, (WPARAM)g_hFont, TRUE);
 

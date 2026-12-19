@@ -266,6 +266,19 @@ static int tn_read_until(struct telnet_conn *tn, const char *pat, int timeout_ms
 	return -1;
 }
 
+/* Drain whatever the peer sends for up to `ms` milliseconds. */
+static void tn_drain(struct telnet_conn *tn, int ms)
+{
+	int waited = 0;
+
+	while (waited < ms) {
+		int rc = tn_recv_step(tn, 200);
+		if (rc < 0)
+			break;
+		waited += 200;
+	}
+}
+
 static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config *cfg,
 			    const struct flasher_callbacks *cb)
 {
@@ -300,8 +313,29 @@ static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config 
 	snprintf(tmp, sizeof(tmp), "%s\n", cfg->pass);
 	send_all(tn->s, (const uint8_t *)tmp, strlen(tmp));
 
-	if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
-		emit_log(cb, "Telnet 登录失败，请核对用户名密码（默认 root / Zte521）");
+	if (cfg->su_pass[0]) {
+		/* SG350H and similar: the login password lands in a restricted
+		 * shell; `su` plus a second password is required for root. */
+		tn_drain(tn, 600);
+		if (!tn->buf || !strstr(tn->buf, "# ")) {
+			send_all(tn->s, (const uint8_t *)"su\n", 3);
+			if (tn_read_until(tn, "assword:", 6000, tmp, sizeof(tmp)) == 0) {
+				snprintf(tmp, sizeof(tmp), "%s\n", cfg->su_pass);
+				send_all(tn->s, (const uint8_t *)tmp, strlen(tmp));
+			} else {
+				/* `su` asked for no password - nudge the prompt. */
+				send_all(tn->s, (const uint8_t *)"\n", 1);
+			}
+		}
+		if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
+			emit_log(cb, "Telnet 登录失败（su 提权失败，请核对登录密码与 su 密码）");
+			sock_close(tn->s);
+			free(tn->buf);
+			memset(tn, 0, sizeof(*tn));
+			return -1;
+		}
+	} else if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
+		emit_log(cb, "Telnet 登录失败，请核对用户名密码（默认 root / Zte521；SG350H 需填写 su 密码）");
 		sock_close(tn->s);
 		free(tn->buf);
 		memset(tn, 0, sizeof(*tn));

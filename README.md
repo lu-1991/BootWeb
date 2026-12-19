@@ -79,6 +79,8 @@ BootWeb/
 1. 网线连接电脑与设备任意 LAN 口（电脑网卡设为自动获取 IP，或手动配置 `192.168.1.100/24`）。
 2. 开启设备原厂 Telnet（默认地址 `192.168.1.1:23`，默认账号 `root`，密码 `Zte521`）。
 
+> **SG350H 注意**：原厂 Telnet 为**两级登录**——输入登录账号密码后进入的是受限 shell，还要执行 `su` 并再输入一次密码才能拿到 root 提示符。使用本工具时请把第二级密码填进「su 密码」栏（脚本用 `--su-password` 传入），其他机型留空即可。
+
 > 本工具仅将 BootWeb 写入空闲 `mtd6` 并设置保护性 U-Boot 启动项，不刷写大固件，保留底层启动保护。
 
 #### 方式 A：Windows 一键刷机工具（推荐）
@@ -97,7 +99,12 @@ BootWeb/
 python3 bootweb/install_from_telnet.py --host 192.168.1.1
 ```
 
-常用可选参数：`--port 23`、`--user root`、`--password Zte521`、`--skip-backup`、`--ubi <factory-ubi.bin>`、`--no-reboot`。
+常用可选参数：`--port 23`、`--user root`、`--password Zte521`、`--su-password <su 二级密码>`、`--skip-backup`、`--ubi <factory-ubi.bin>`、`--no-reboot`。
+
+> SG350H 需额外传 `--su-password`，例如：
+> ```bash
+> python3 bootweb/install_from_telnet.py --host 192.168.1.1 --user root --password '<登录密码>' --su-password '<su 密码>'
+> ```
 
 ---
 

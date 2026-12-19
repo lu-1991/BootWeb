@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Toolless BootWeb + PonWrt Telnet installer for F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2.
+Toolless BootWeb + PonWrt Telnet installer for F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 / SG350H.
 Connects to OEM Telnet (default 192.168.1.1:23), backs up critical OEM
 partitions, optionally flashes factory-ubi.bin (F7610U only), installs
 BootWeb into mtd6, and sets the protected U-Boot env in mtd1+0xA0000.
+SG350H needs a two-stage login: pass `--su-password` for the `su` prompt.
 """
 
 import argparse
@@ -164,18 +165,35 @@ class TelnetShell:
             self._pump(0.15)
         raise TimeoutError(f"Timed out waiting for {patterns!r}; buffer={self.buf[-200:]!r}")
 
-    def login(self, user: str, password: str) -> None:
+    def login(self, user: str, password: str, su_password: str = "") -> None:
         matched = self.read_until(["Login:", "login:", "# ", "$ "], timeout=10.0)
         if "ogin:" in matched:
             self.sock.sendall((user + "\n").encode())
             m2 = self.read_until(["Password:", "password:", "# ", "$ "], timeout=8.0)
             if "assword:" in m2:
                 self.sock.sendall((password + "\n").encode())
-                self.read_until(["# ", "$ "], timeout=8.0)
+                if su_password:
+                    # SG350H (and similar models) drop into a restricted shell
+                    # after the login password; `su` + a second password is
+                    # required before commands can run as root.
+                    self.escalate_root(su_password)
+                else:
+                    self.read_until(["# ", "$ "], timeout=8.0)
         self.sock.sendall(b"\n")
         time.sleep(0.2)
         self._pump(0.2)
         self.buf = ""
+
+    def escalate_root(self, su_password: str) -> None:
+        """Run `su` and supply its password to reach a root shell."""
+        time.sleep(0.4)
+        self._pump(0.4)
+        self.buf = ""
+        self.sock.sendall(b"su\n")
+        matched = self.read_until(["Password:", "password:", "# "], timeout=10.0)
+        if "assword:" in matched:
+            self.sock.sendall((su_password + "\n").encode())
+        self.read_until(["# ", "#\n"], timeout=10.0)
 
     def exec_cmd(self, cmd: str, timeout: float = 30.0) -> tuple[int, str]:
         self._cmd_seq += 1
@@ -365,6 +383,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=23)
     ap.add_argument("--user", default="root")
     ap.add_argument("--password", default="Zte521")
+    ap.add_argument("--su-password", default="",
+                    help="Second-stage `su` password for OEM Telnet (required on SG350H, where the login shell is not root)")
     ap.add_argument("--ubi", default="", help="Optional path to factory-ubi.bin (default: install BootWeb only)")
     ap.add_argument("--backup-dir", default=os.path.join(here, "backups"))
     ap.add_argument("--skip-backup", action="store_true")
@@ -409,7 +429,7 @@ def main() -> int:
     print(f"[1/6] Connecting OEM Telnet {args.host}:{args.port} ...")
     tn = TelnetShell(args.host, args.port)
     try:
-        tn.login(args.user, args.password)
+        tn.login(args.user, args.password, args.su_password)
         rc, mtd_txt = tn.exec_cmd("uname -n 2>/dev/null; cat /proc/cmdline 2>/dev/null; cat /proc/mtd", timeout=8.0)
         if rc != 0:
             raise RuntimeError(f"Failed reading /proc/mtd:\n{mtd_txt}")

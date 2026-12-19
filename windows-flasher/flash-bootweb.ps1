@@ -135,12 +135,23 @@ class TelnetClient {
         $this.Stream.Write($b, 0, $b.Length)
     }
 
-    [void] Login([string]$User, [string]$Pass) {
+    [void] Login([string]$User, [string]$Pass, [string]$SuPass) {
         $null = $this.ReadUntil("ogin:", 8000)
         $this.WriteLine($User)
         $null = $this.ReadUntil("assword:", 8000)
         $this.WriteLine($Pass)
-        $null = $this.ReadUntil("# ", 8000)
+        if (-not [string]::IsNullOrEmpty($SuPass)) {
+            # SG350H 等机型：登录密码后仍是受限 shell，需要 su + 二级密码才能拿到 root
+            $this.Pump(600)
+            if ($this.Buf.IndexOf("# ") -lt 0) {
+                $this.WriteLine("su")
+                $null = $this.ReadUntil("assword:", 8000)
+                $this.WriteLine($SuPass)
+            }
+            $null = $this.ReadUntil("# ", 8000)
+        } else {
+            $null = $this.ReadUntil("# ", 8000)
+        }
     }
 
     [hashtable] Exec([string]$Cmd, [int]$TimeoutMs) {
@@ -262,6 +273,7 @@ $User = Read-Host "Telnet 用户名 (直接回车默认 root)"
 if ([string]::IsNullOrWhiteSpace($User)) { $User = "root" }
 $Pass = Read-Host "Telnet 密码 (直接回车默认 Zte521)"
 if ([string]::IsNullOrWhiteSpace($Pass)) { $Pass = "Zte521" }
+$SuPass = Read-Host "su 提权密码 (仅 SG350H 等需 su 的机型填写，其他机型直接回车跳过)"
 
 Write-Host "`n请选择操作:"
 Write-Host "  [1] 一键刷入网页版 U-Boot (BootWeb) 并进入网页控制台"
@@ -281,7 +293,7 @@ if ($Choice -eq "2") {
         exit 0
     }
     $tn = [TelnetClient]::new($HostIp, 23)
-    $tn.Login($User, $Pass)
+    $tn.Login($User, $Pass, $SuPass)
     $r1 = $tn.Exec("cat /proc/mtd", 8000)
     $tn.Close()
     Write-Host $r1.Output
@@ -296,7 +308,7 @@ if ($Choice -eq "3") {
     $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))).Trim()
     $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
     $tn = [TelnetClient]::new($HostIp, 23)
-    $tn.Login($User, $Pass)
+    $tn.Login($User, $Pass, $SuPass)
     $null = $tn.Exec("rm -f /tmp/zx_recv /upgtempfile/zx_recv && : > /tmp/zx_recv", 5000)
     for ($off = 0; $off -lt $RecvBytes.Length; $off += 96) {
         $chunk = [Math]::Min(96, $RecvBytes.Length - $off)
@@ -339,7 +351,7 @@ $RecvB64 = ([System.IO.File]::ReadAllText((Join-Path $SupportDir "zx_recv.b64"))
 $RecvBytes = [System.Convert]::FromBase64String($RecvB64)
 
 $tn = [TelnetClient]::new($HostIp, 23)
-$tn.Login($User, $Pass)
+$tn.Login($User, $Pass, $SuPass)
 $mtd = $tn.Exec("uname -n 2>/dev/null; cat /proc/cmdline 2>/dev/null; cat /proc/mtd", 8000)
 $isU = ($mtd.Output -match 'mtd1: 000e0000.*"u-boot"') -and ($mtd.Output -match 'mtd6: 00100000.*"middleware"') -and ($mtd.Output -match 'mtd8: 03000000.*"kernel2"')
 $isM0 = ($mtd.Output -match 'mtd1: 000e0000.*"u-boot"') -and ($mtd.Output -match 'mtd6: 00100000.*"middle"') -and ($mtd.Output -match 'mtd7: 02300000.*"kernel1"') -and ($mtd.Output -match 'mtd8: 02300000.*"kernel2"')
@@ -377,7 +389,7 @@ $inst = $tn.Exec("chmod 755 /tmp/zx_bootweb_ctl && /tmp/zx_bootweb_ctl install /
 if ($inst.Code -ne 0) { $tn.Close(); throw "安装 BootWeb 失败:`n$($inst.Output)" }
 $st = $tn.Exec("/tmp/zx_bootweb_ctl status", 8000)
 Write-Host $st.Output
-$null = $tn.Exec("rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
+$null = $tn.Exec("rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv", 5000)
 if ($st.Output -notmatch "boot_mode: bootweb" -or $st.Output -notmatch "bootweb: installed") { $tn.Close(); throw "zx_bootweb_ctl status 校验异常" }
 
 Write-Host "[3/3] 正在重启设备，约 20~25 秒后将自动进入 BootWeb 网页刷机台..."
