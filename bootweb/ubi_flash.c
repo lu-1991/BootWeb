@@ -1198,8 +1198,16 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 			continue;
 		good++;
 
+#if defined(SOC_SG350H)
+		/* SG350H Denali parallel NAND: a fresh UBI format starts every PEB
+		 * at erase counter 1, so skip the extra page-0 read that only
+		 * carries the old erase counter forward.  Saves one full page read
+		 * per block on the slow PIO path. */
+		(void)old_ec;
+#else
 		if (nand_read_page(blk, 0, pg) == 0 && parse_ec_hdr(pg, &old_ec, NULL) == 0)
 			new_ec = old_ec + 1ULL;
+#endif
 
 		if (nand_erase_block(blk) != 0) {
 			ubi_invalidate_cache();
@@ -1221,8 +1229,8 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 		if ((formatted % 32U) == 0U)
 			led_set(GPIO_LED_WAN, (formatted >> 5) & 1U);
 		if ((formatted % 128U) == 0U || i + 1U == UBI_PART_NR_BLKS)
-			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks\n",
-				i + 1U, UBI_PART_NR_BLKS);
+			bprintf("[BootWeb] UBI rebuild progress: %u / %u blocks (%u ms)\n",
+				i + 1U, UBI_PART_NR_BLKS, (unsigned)get_time_ms());
 	}
 	led_set(GPIO_LED_WAN, 1);
 

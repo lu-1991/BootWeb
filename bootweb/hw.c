@@ -917,6 +917,38 @@ static int is_writable_block(uint32_t block)
 static uint8_t g_dn_indexed;
 static uint8_t g_dn_nbanks;
 static uint8_t g_dn_ready;
+static uint8_t g_dn_selected;		/* dn_select() geometry already programmed */
+static uint8_t g_dn_ecc_state = 0xffU;	/* cached DN_REG_ECC_ENABLE value */
+static uint8_t g_dn_spare_state = 0xffU;	/* cached DN_REG_TRANSFER_SPARE value */
+
+/* Throughput accounting (milliseconds per op type).  The Denali path is pure
+ * PIO, so a periodic summary next to the rebuild progress shows whether the
+ * time goes into NAND array waits (erase/program/load) or into controller and
+ * PIO overhead.  Printed every DN_TIMING_WINDOW operations. */
+#define DN_TIMING_WINDOW		256U
+static uint32_t g_dn_t_rd, g_dn_t_er, g_dn_t_wr, g_dn_t_bad;
+static uint32_t g_dn_n_rd, g_dn_n_er, g_dn_n_wr, g_dn_n_bad;
+static uint32_t g_dn_n_ops;
+
+static void dn_timing_account(uint32_t *t_ms, uint32_t *n, uint64_t t0)
+{
+	*t_ms += (uint32_t)(get_time_ms() - t0);
+	(*n)++;
+	if (++g_dn_n_ops >= DN_TIMING_WINDOW) {
+		bprintf("[NAND] Denali timing: rd %u/%u ms, erase %u/%u ms, wr %u/%u ms, bad %u/%u ms\n",
+			g_dn_t_rd, g_dn_n_rd, g_dn_t_er, g_dn_n_er,
+			g_dn_t_wr, g_dn_n_wr, g_dn_t_bad, g_dn_n_bad);
+		g_dn_t_rd = 0U;
+		g_dn_t_er = 0U;
+		g_dn_t_wr = 0U;
+		g_dn_t_bad = 0U;
+		g_dn_n_rd = 0U;
+		g_dn_n_er = 0U;
+		g_dn_n_wr = 0U;
+		g_dn_n_bad = 0U;
+		g_dn_n_ops = 0U;
+	}
+}
 
 static uint32_t dn_reg_r(uint32_t off)
 {
@@ -960,13 +992,16 @@ static uint32_t dn_wait_irq(uint32_t mask)
 		st = dn_reg_r(DN_REG_INTR_STATUS(0U));
 		if (st & mask)
 			return st;
-		udelay(1);
+		if ((i & 0x3fU) == 0x3fU)
+			udelay(1);
 	}
 	return 0;
 }
 
 static void dn_select(void)
 {
+	if (g_dn_selected)
+		return;
 	dn_reg_w(DN_REG_PAGES_PER_BLOCK, DN_PAGES_PER_BLK);
 	dn_reg_w(DN_REG_DEVICE_WIDTH, 0U);
 	dn_reg_w(DN_REG_DEVICE_MAIN_SIZE, DN_PAGE_SIZE);
@@ -976,6 +1011,27 @@ static void dn_select(void)
 	dn_reg_w(DN_REG_CFG_DATA_BLOCK, DN_ECC_STEP_SIZE);
 	dn_reg_w(DN_REG_CFG_LAST_DATA_BLOCK, DN_ECC_STEP_SIZE);
 	dn_reg_w(DN_REG_CFG_NUM_DATA_BLOCKS, DN_ECC_STEPS);
+	g_dn_selected = 1U;
+}
+
+static void dn_set_ecc(uint32_t on)
+{
+	uint8_t v = on ? 1U : 0U;
+
+	if (g_dn_ecc_state != v) {
+		dn_reg_w(DN_REG_ECC_ENABLE, v);
+		g_dn_ecc_state = v;
+	}
+}
+
+static void dn_set_spare(uint32_t on)
+{
+	uint8_t v = on ? 1U : 0U;
+
+	if (g_dn_spare_state != v) {
+		dn_reg_w(DN_REG_TRANSFER_SPARE, v);
+		g_dn_spare_state = v;
+	}
 }
 
 static void dn_cmd(uint8_t cmd)
@@ -1018,11 +1074,15 @@ int nand_init(uint8_t id_out[4])
 		g_dn_nbanks = 1U;
 	g_dn_indexed = (features & (1U << 11)) ? 1U : 0U;
 
+	g_dn_selected = 0U;
+	g_dn_ecc_state = 0xffU;
+	g_dn_spare_state = 0xffU;
+
 	dn_reg_w(DN_REG_SPARE_AREA_SKIP, 2U);
-	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_set_spare(0U);
 	dn_reg_w(DN_REG_RB_PIN_ENABLED, (1U << g_dn_nbanks) - 1U);
 	dn_reg_w(DN_REG_CHIP_EN_DONT_CARE, 1U);
-	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_set_ecc(1U);
 	dn_reg_w(DN_REG_SPARE_AREA_MARKER, 0xffffU);
 	dn_reg_w(DN_REG_WRITE_PROTECT, 1U);
 	dn_clear_irq();
@@ -1053,10 +1113,30 @@ int nand_init(uint8_t id_out[4])
 		return -1;
 	}
 	g_dn_ready = 1U;
+
+	/* Read-only boot self-test: one page read of the boot block (safe, never
+	 * written) so the serial log immediately shows the per-page cost. */
+	{
+		static uint8_t tpg[NAND_PAGE_SIZE];
+		uint64_t t0 = get_time_ms();
+		int rc = nand_read_page(0U, 0U, tpg);
+
+		bprintf("[NAND] Denali selftest: read blk0 pg0 rc=%d in %u ms\n",
+			rc, (unsigned)(get_time_ms() - t0));
+		g_dn_t_rd = 0U;
+		g_dn_t_er = 0U;
+		g_dn_t_wr = 0U;
+		g_dn_t_bad = 0U;
+		g_dn_n_rd = 0U;
+		g_dn_n_er = 0U;
+		g_dn_n_wr = 0U;
+		g_dn_n_bad = 0U;
+		g_dn_n_ops = 0U;
+	}
 	return 0;
 }
 
-int nand_block_is_bad(uint32_t block)
+static int dn_block_is_bad(uint32_t block)
 {
 	uint8_t bbm = 0xffU;
 	uint32_t page_idx, st;
@@ -1066,8 +1146,8 @@ int nand_block_is_bad(uint32_t block)
 	page_idx = block * DN_PAGES_PER_BLK;
 
 	dn_select();
-	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
-	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
 	dn_clear_irq();
 	dn_cmd(0x00U);
 	dn_page_addr(DN_PAGE_SIZE, page_idx);
@@ -1079,7 +1159,16 @@ int nand_block_is_bad(uint32_t block)
 	return bbm != 0xffU;
 }
 
-int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
+int nand_block_is_bad(uint32_t block)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_block_is_bad(block);
+
+	dn_timing_account(&g_dn_t_bad, &g_dn_n_bad, t0);
+	return rc;
+}
+
+static int dn_read_page(uint32_t block, uint32_t page, uint8_t *buf)
 {
 	uint32_t page_idx, st, i, w, addr;
 
@@ -1088,8 +1177,8 @@ int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
 	page_idx = block * DN_PAGES_PER_BLK + page;
 
 	dn_select();
-	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
-	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
 	dn_clear_irq();
 
 	dn_cmd(0x00U);
@@ -1124,9 +1213,8 @@ int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
 		 * kernel1 pages do).  Fall back to a raw (ECC-disabled) reread of
 		 * the main area so backups and scans still see the payload instead
 		 * of 0xff. */
-		dn_select();
-		dn_reg_w(DN_REG_ECC_ENABLE, 0U);
-		dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+		dn_set_ecc(0U);
+		dn_set_spare(0U);
 		dn_clear_irq();
 		dn_cmd(0x00U);
 		dn_page_addr(0U, page_idx);
@@ -1150,7 +1238,16 @@ int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
 	return 0;
 }
 
-int nand_erase_block(uint32_t block)
+int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_read_page(block, page, buf);
+
+	dn_timing_account(&g_dn_t_rd, &g_dn_n_rd, t0);
+	return rc;
+}
+
+static int dn_erase_block(uint32_t block)
 {
 	uint32_t st, page_idx;
 
@@ -1162,7 +1259,7 @@ int nand_erase_block(uint32_t block)
 	}
 
 	dn_select();
-	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
+	dn_set_ecc(1U);
 	dn_clear_irq();
 	page_idx = block * DN_PAGES_PER_BLK;
 	dn_host_w(DN_MAP10 | page_idx, DN_ERASE_CMD);
@@ -1177,7 +1274,16 @@ int nand_erase_block(uint32_t block)
 	return 0;
 }
 
-int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
+int nand_erase_block(uint32_t block)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_erase_block(block);
+
+	dn_timing_account(&g_dn_t_er, &g_dn_n_er, t0);
+	return rc;
+}
+
+static int dn_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 {
 	uint32_t page_idx, st, i, w, addr;
 
@@ -1190,8 +1296,8 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	page_idx = block * DN_PAGES_PER_BLK + page;
 
 	dn_select();
-	dn_reg_w(DN_REG_ECC_ENABLE, 1U);
-	dn_reg_w(DN_REG_TRANSFER_SPARE, 0U);
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
 	dn_clear_irq();
 
 	dn_cmd(0x80U);
@@ -1215,6 +1321,15 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	dn_cmd(0x10U);
 	(void)dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
 	return 0;
+}
+
+int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_write_page(block, page, buf);
+
+	dn_timing_account(&g_dn_t_wr, &g_dn_n_wr, t0);
+	return rc;
 }
 #else
 static uint8_t g_nand_mfr;
