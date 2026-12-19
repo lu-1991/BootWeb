@@ -1553,9 +1553,11 @@ static const char G7611V2_OEM_BOOTARGS_KV[] =
 	"swiotlb=128 vid=81 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M;";
 #endif
 
+#if defined(SOC_SG350H)
 /* SG350H OEM bootargs: rdinit initramfs style, no vid/root= (from factory env) */
 static const char SG350H_OEM_BOOTARGS_KV[] =
 	"bootargs=console=ttyAMA0,115200n8 rdinit=/sbin/init ";
+#endif
 
 static const char *get_oem_bootargs_kv(uint32_t *len_out)
 {
