@@ -1,0 +1,109 @@
+name: Build BootWeb
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build all targets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential python3 \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            binutils-mingw-w64-x86-64 gcc-mingw-w64-x86-64
+
+      - name: Show toolchain versions
+        run: |
+          aarch64-linux-gnu-gcc --version | head -n1
+          x86_64-w64-mingw32-gcc --version | head -n1
+          python3 --version
+
+      - name: Clean build
+        run: make clean && make dist
+
+      - name: Verify artifacts
+        run: |
+          python3 - <<'PY'
+          import os
+          import struct
+          import zlib
+
+          EXPECT = {
+              "bootweb.uImage": "F7610U BootWeb",
+              "bootweb-g7615.uImage": "G7615 BootWeb",
+              "bootweb-133.uImage": "ZX133 BootWeb",
+              "bootweb-sg350h.uImage": "SG350H BootWeb",
+          }
+          ok = True
+          for name, title in EXPECT.items():
+              path = os.path.join("dist", name)
+              if not os.path.isfile(path):
+                  print(f"[FAIL] missing {path}")
+                  ok = False
+                  continue
+              data = open(path, "rb").read()
+              h = struct.unpack(">7I4B32s", data[:64])
+              checks = {
+                  "magic": h[0] == 0x27051956,
+                  "load": h[4] == 0x8F000000,
+                  "entry": h[5] == 0x8F000000,
+                  "os/arch": h[7] == 17 and h[8] == 22,
+                  "type": h[9] == 1,
+                  "name": h[11].rstrip(b"\x00").decode() == title,
+                  "dcrc": zlib.crc32(data[64:]) & 0xFFFFFFFF == h[6],
+                  "size": 4096 <= len(data) <= 262144,
+              }
+              failed = [k for k, v in checks.items() if not v]
+              status = "PASS" if not failed else "FAIL[" + ",".join(failed) + "]"
+              print(f"[{status}] {name} ({len(data)} B)")
+              if failed:
+                  ok = False
+          if not ok:
+              raise SystemExit("artifact verification failed")
+          print("Artifact verification: ALL PASS")
+          PY
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: BootWeb-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## BootWeb 多平台固件
+
+            | 镜像 | 机型 |
+            | --- | --- |
+            | `bootweb.uImage` | ZX279131 (F7610 / F7610U / F4610U / F7610M0) |
+            | `bootweb-g7615.uImage` | ZX279132 (G7615 / HX5-FM1Pro) |
+            | `bootweb-133.uImage` | ZX279133 (G7615AV5 / G7611V2) |
+            | `bootweb-sg350h.uImage` | ZX279133 (Star SG350H) |
+
+            `BootWeb-Windows刷机工具.zip` 已内嵌四平台镜像，自动识别机型。
+          files: |
+            dist/*.uImage
+            dist/*.zip
+            dist/zx_bootweb_ctl
+            dist/zx_bootweb_ctl_ponwrt
