@@ -1220,11 +1220,17 @@ int ubi_rebuild_partition(char *msg_buf, size_t msg_sz)
 			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：写入头部 %u 出错", blk);
 			return -1;
 		}
+#if !defined(SOC_SG350H)
+		/* SG350H: skip the read-back verify.  nand_write_page() already
+		 * checks the controller's PROGRAM_FAIL / timeout interrupt, and
+		 * one extra full page read per PEB is a large cost on the slow
+		 * Denali PIO path. */
 		if (nand_read_page(blk, 0, pg) != 0 || be32_r(pg) != UBI_EC_MAGIC) {
 			ubi_invalidate_cache();
 			bsnprintf(msg_buf, msg_sz, "重建 UBI 失败：回读校验 %u 出错", blk);
 			return -1;
 		}
+#endif
 		formatted++;
 		if ((formatted % 32U) == 0U)
 			led_set(GPIO_LED_WAN, (formatted >> 5) & 1U);
