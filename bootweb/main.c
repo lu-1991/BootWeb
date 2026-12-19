@@ -50,11 +50,15 @@ int bootweb_main(int argc, char *const argv[])
 		zxbw_save_state(&st);
 		enter_web = 1;
 	} else {
-		/* 3000ms WiFi / LED / Reset button window (active-low GPIO 40/42/44) */
+		/* 3000ms recovery button window */
 		uint64_t t0 = get_time_ms();
 		uint32_t low_ms = 0;
 		int pressed_btn = -1;
+#if defined(SOC_SG350H)
+		bprintf("[BootWeb] Hold Reset button within 3s for Web recovery...\n");
+#else
 		bprintf("[BootWeb] Hold WiFi / LED / Reset button within 3s for Web recovery...\n");
+#endif
 		while ((get_time_ms() - t0) < 3000ULL) {
 			uint64_t elapsed = get_time_ms() - t0;
 			int btn = recovery_button_pressed();
@@ -63,8 +67,13 @@ int bootweb_main(int argc, char *const argv[])
 				low_ms += 10U;
 				pressed_btn = btn;
 				if (low_ms >= 50U) {
+#if defined(SOC_SG350H)
+					bprintf("[BootWeb] Reset button (GPIO %d) pressed -> entering Web recovery\n",
+						pressed_btn);
+#else
 					bprintf("[BootWeb] Button GPIO %d pressed -> entering Web recovery\n",
 						pressed_btn);
+#endif
 					enter_web = 1;
 					break;
 				}

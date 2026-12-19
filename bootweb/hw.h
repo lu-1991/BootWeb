@@ -67,6 +67,21 @@
 #define GPIO_G7611V2_LED_WAN	28U	/* gpio1.12 */
 #define GPIO_G7611V2_LED_WLAN	29U	/* gpio1.13 */
 
+#if defined(SOC_SG350H)
+/* SG350H direct GPIOs (ZX279133 pinctrl, different pads from G7615AV5):
+ *   Reset  gpio0.0  = p0-14 (pinmux 0x10e20000[30:29] = 1)
+ *   POWER  gpio0.13 = p0-12 (pinmux 0x10e20000[26:25] = 3)
+ *   NET    gpio1.8  = p1-9  (pinmux 0x10e20004[24:23] = 2)
+ *   LOS    gpio2.2  = p2-5  (pinmux 0x10e20008[7]    = 1)
+ *   PON    gpio3.15 = p4-3  (pinmux 0x10e20010[5]    = 1)
+ * All LEDs active-low. */
+#define GPIO_SG350H_BTN_RESET	0U
+#define GPIO_SG350H_LED_POWER	13U
+#define GPIO_SG350H_LED_NET	24U
+#define GPIO_SG350H_LED_LOS	34U
+#define GPIO_SG350H_LED_PON	63U
+#endif
+
 #define SSP0_BASE		0x14f05000UL
 #define PPS_BASE		0x18000000UL
 #define SERDES_BASE		0x16100000UL

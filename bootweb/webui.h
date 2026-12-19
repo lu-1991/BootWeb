@@ -39,7 +39,9 @@ static const char BOOTWEB_HTML[] =
 ".rst-item input[type=file]{min-width:170px;padding:5px 8px;background:#1e293b}"
 ".rst-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid #334155}"
 "</style></head><body><div class='wrap'>"
-#if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+"<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>SG350H | 192.168.1.1</span></div>"
+#elif defined(SOC_ZX279133)
 "<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>ZX279133 | 192.168.1.1</span></div>"
 #elif defined(SOC_ZX279132)
 "<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>ZX279132 | 192.168.1.1</span></div>"
@@ -48,7 +50,11 @@ static const char BOOTWEB_HTML[] =
 #endif
 "<div class='grid' id='info'><div class='kv'><div class='k'>状态</div><div class='v'>正在读取...</div></div></div>"
 "<div class='card'><div class='card-hd'><h2>刷入 OpenWrt</h2><span class='sub'>支持 sysupgrade / factory-ubi 固件上传写入</span></div>"
+#if defined(SOC_SG350H)
+"<div class='note'><b>提示：</b>首次刷机请先点击「重建 UBI」，完成后再上传固件刷机（后续升级无需重复重建）。未刷入 OpenWrt 前，设备断电或重启将自动引导进入原厂系统（通电时按住 Reset 键可随时回到本恢复台）。</div>"
+#else
 "<div class='note'><b>提示：</b>首次刷机请先点击「重建 UBI」，完成后再上传固件刷机（后续升级无需重复重建）。未刷入 OpenWrt 前，设备断电或重启将自动引导进入原厂系统（通电时按住 WiFi / LED 键可随时回到本恢复台）。</div>"
+#endif
 "<div class='row'>"
 "<button id='btnRebuild' class='btn-warn' onclick='doRebuild()'>重建 UBI</button>"
 "<input type='file' id='fw' accept='.bin,.img,.itb'>"
@@ -174,7 +180,11 @@ static const char BOOTWEB_HTML[] =
 "xhr.onload=function(){try{var j=JSON.parse(xhr.responseText);if(!j.ok){setBusy(false);$('rstLog').textContent='['+(k+1)+'/'+n+'] 还原 mtd'+p.idx+' 失败: '+j.msg;return;}"
 "$('rstLog').textContent='['+(k+1)+'/'+n+'] '+j.msg;step(k+1);}catch(e){setBusy(false);$('rstLog').textContent=xhr.responseText;}};"
 "xhr.onerror=function(){setBusy(false);$('rstLog').textContent='['+(k+1)+'/'+n+'] 传输中断，请检查网线连接';};xhr.send(f);}step(0);}"
+#if defined(SOC_SG350H)
+"function doBootOem(){if(busy)return;if(!confirm('确认保存单次原厂启动标记并立即重启？\\n• 将直接引导进入原厂系统 kernel1\\n• 保留 BootWeb（后续通电按住 Reset 键 3 秒仍可回到恢复台）'))return;"
+#else
 "function doBootOem(){if(busy)return;if(!confirm('确认保存单次原厂启动标记并立即重启？\\n• 将直接引导进入原厂系统 kernel1\\n• 保留 BootWeb（后续通电按住 WiFi / LED 键 3 秒仍可回到恢复台）'))return;"
+#endif
 "setBusy(true);$('rstBar').style.width='50%';$('rstLog').textContent='正在保存启动标记并重启进入原厂系统...';"
 "fetch('/api/boot_oem',{method:'POST'}).then(r=>r.json()).then(j=>{setBusy(false);$('rstBar').style.width='100%';$('rstLog').textContent=j.ok?j.msg:('操作失败: '+j.msg);}).catch(()=>{setBusy(false);$('rstLog').textContent='请求失败，请检查网线连接';});}"
 "function doRestoreOem(){if(busy)return;if(!confirm('确认卸载 BootWeb 并恢复原厂 U-Boot 引导？\\n• 将恢复原厂 U-Boot 环境变量\\n• 将自动清空 BootWeb 所在分区（卸载恢复台）\\n• 若曾点击过「重建 UBI」，请确保已完成上方 mtd'+firstIdx+' ~ mtd'+lastIdx+' 原厂分区还原\\n确认后将立即重启进入原厂系统。'))return;"

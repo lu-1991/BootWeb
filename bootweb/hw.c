@@ -315,12 +315,61 @@ static void gpio_set_dir_in(uint32_t pin)
 	mmio_w32(GPIO_DIR(b), mmio_r32(GPIO_DIR(b)) & ~m);
 }
 
+#if defined(SOC_SG350H)
+static uint8_t g_sg350h_btn_ok;
+
+/* Read-modify-write one pin's mux field in the ZX279133 pinmux block
+ * (0x10e20000 + bank*4; see zx279133 pinctrl driver). */
+static void pinmux_set_field(uint32_t bank_off, uint32_t shift,
+			     uint32_t width, uint32_t val)
+{
+	uint32_t addr = PINMUX1_BASE + bank_off;
+	uint32_t v = mmio_r32(addr);
+	uint32_t mask = ((1U << width) - 1U) << shift;
+
+	mmio_w32(addr, (v & ~mask) | ((val << shift) & mask));
+}
+#endif
+
 void gpio_init(void)
 {
 	size_t i;
 
 #if defined(SOC_ZX279133)
 	mmio_w32(TOPCRM_BASE + 0x38U, mmio_r32(TOPCRM_BASE + 0x38U) | (3U << 15));
+#if defined(SOC_SG350H)
+	/* SG350H: NEVER write the G7615AV5 pinmux table here.  On this board
+	 * p3-9..12 / p4-0..1 are the parallel Denali NAND bus (SPIFC on
+	 * G7615AV5), p2-0..1 is MDIO1 (GPY211C), and p1-8 / p2-5 etc. are the
+	 * front LEDs.  The G7615AV5 table switches the NAND pads to SPIFC and
+	 * MDIO1 to GPIO, which makes every NAND page read time out and kills
+	 * LAN1.  OEM U-Boot has already configured the pinmux we need, so only
+	 * claim the Reset key and the four LED pads (read-modify-write). */
+	{
+		uint32_t mux;
+
+		/* Reset key: p0-14 = gpio0.0, field [30:29] -> 1 (GPIO).
+		 * Vendor U-Boot leaves this field at 0; claim it and verify. */
+		mux = mmio_r32(PINMUX1_BASE + 0x00U);
+		mux = (mux & ~0x60000000U) | 0x20000000U;
+		mmio_w32(PINMUX1_BASE + 0x00U, mux);
+		g_sg350h_btn_ok =
+			(((mmio_r32(PINMUX1_BASE + 0x00U) >> 29) & 3U) == 1U);
+		if (g_sg350h_btn_ok)
+			gpio_set_dir_in(GPIO_SG350H_BTN_RESET);
+
+		/* LED pads -> GPIO function (active-low) */
+		pinmux_set_field(0x00U, 25U, 2U, 3U);	/* p0-12 gpio0.13 POWER */
+		pinmux_set_field(0x04U, 23U, 2U, 2U);	/* p1-9  gpio1.8  NET */
+		pinmux_set_field(0x08U, 7U, 1U, 1U);	/* p2-5  gpio2.2  LOS */
+		pinmux_set_field(0x10U, 5U, 1U, 1U);	/* p4-3  gpio3.15 PON */
+		gpio_set_output(GPIO_SG350H_LED_POWER, 0);	/* on */
+		gpio_set_output(GPIO_SG350H_LED_NET, 1);
+		gpio_set_output(GPIO_SG350H_LED_LOS, 1);
+		gpio_set_output(GPIO_SG350H_LED_PON, 1);
+		return;
+	}
+#endif
 	if (hw_is_g7611v2()) {
 		static const uint32_t pinmux1_g7611v2[6] = {
 			0x3e00c8e3U, 0x012db018U, 0x00fdd7efU,
@@ -398,6 +447,14 @@ int gpio_get(uint32_t pin)
 
 int recovery_button_pressed(void)
 {
+#if defined(SOC_SG350H)
+	/* SG350H has a single Reset key on gpio0.0 (pinctrl pin14, active-low).
+	 * Reading is only valid when the pinmux field was claimed and DIR is
+	 * input; gpio_init() takes care of both. */
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG350H_BTN_RESET) == 0)
+		return (int)GPIO_SG350H_BTN_RESET;
+	return -1;
+#else
 #if defined(SOC_ZX279133)
 	if (hw_is_g7611v2()) {
 		if (gpio_get(GPIO_G7611V2_BTN_RESET) == 0)
@@ -416,6 +473,7 @@ int recovery_button_pressed(void)
 	if (gpio_get(GPIO_BTN_LED) == 0)
 		return (int)GPIO_BTN_LED;
 	return -1;
+#endif
 }
 
 void gpio_set_output(uint32_t pin, int high)
@@ -431,6 +489,27 @@ void gpio_set_output(uint32_t pin, int high)
 
 void led_set(uint32_t pin, int on)
 {
+#if defined(SOC_SG350H)
+	/* SG350H front-panel LEDs: direct GPIOs, active-low.  Map the generic
+	 * BootWeb LED roles onto the four real lamps; WiFi/expander roles are
+	 * not wired on this board. */
+	{
+		uint32_t mapped;
+
+		if (pin == GPIO_LED_POWER)
+			mapped = GPIO_SG350H_LED_POWER;
+		else if (pin == GPIO_LED_FAULT || pin == GPIO_LED_LOS)
+			mapped = GPIO_SG350H_LED_LOS;
+		else if (pin == GPIO_LED_PON)
+			mapped = GPIO_SG350H_LED_PON;
+		else if (pin == GPIO_LED_WAN)
+			mapped = GPIO_SG350H_LED_NET;
+		else
+			return;
+		gpio_set_output(mapped, on ? 0 : 1);
+		return;
+	}
+#else
 #ifdef SOC_ZX279133
 	if (hw_is_g7611v2()) {
 		uint32_t mapped = pin;
@@ -474,6 +553,7 @@ void led_set(uint32_t pin, int on)
 #endif
 	/* LEDs are active-low */
 	gpio_set_output(pin, on ? 0 : 1);
+#endif
 }
 
 void soc_reset(void)
