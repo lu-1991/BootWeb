@@ -1284,10 +1284,18 @@ static void zx_eth_hw_init(const uint8_t mac[6])
 		/* Enable SIPC TX+RX+clk */
 		nppt_w(0x04000U, 3U);
 
-		/* Wake internal GEPHYs (11, 12, 13) and make sure autoneg is on */
+		/* Configure + wake internal GEPHYs (11, 12, 13): same 1000M
+		 * register set the G7615AV5 branch applies to the internal
+		 * GEPHYs, then restart autoneg.  Without 0x10/0x11/0x18 the
+		 * PHY can settle on 100M instead of 1000M. */
 		for (i = 1U; i < BW_NR_PORTS; i++) {
-			int bmcr = mdio_read_reg(g_phy_addr[i], 0x00);
-			if (bmcr >= 0 && ((bmcr & 0x0800) || !(bmcr & 0x1000)))
+			int bmcr;
+			mdio_write_reg(g_phy_addr[i], 0x10, 0xb640U);
+			mdio_write_reg(g_phy_addr[i], 0x11, 0x18U);
+			mdio_write_reg(g_phy_addr[i], 0x18, 0x0005U);
+			mdio_read_reg(g_phy_addr[i], 0x19);
+			bmcr = mdio_read_reg(g_phy_addr[i], 0x00);
+			if (bmcr >= 0)
 				mdio_write_reg(g_phy_addr[i], 0x00,
 					       (uint16_t)(((uint32_t)bmcr & ~0x0800U) | 0x1200U));
 		}
