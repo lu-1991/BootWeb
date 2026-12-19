@@ -672,6 +672,7 @@ static int is_legacy_merged_part(const char *name)
 {
 #if defined(SOC_SG350H)
 	/* SG350H ships a per-model FIT/DTB; do not rewrite its partitions. */
+	(void)name;
 	return 0;
 #elif defined(SOC_ZX279133)
 	return (bw_strcmp(name, "partition@7700000") == 0 ||
@@ -1659,9 +1660,11 @@ static int write_verified_env_block(uint32_t env_blk, uint8_t *env_buf, uint32_t
 				  char *msg_buf, size_t msg_sz)
 {
 	static uint8_t pg[NAND_PAGE_SIZE];
-	uint32_t npages, p;
+	uint32_t npages;
 #ifdef SOC_SG350H
 	uint32_t b, q, written = 0;
+#else
+	uint32_t p;
 #endif
 
 	env_buf[used_len++] = 0;
