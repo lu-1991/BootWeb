@@ -127,7 +127,7 @@ static const char BOOTWEB_HTML[] =
 "$('bkpRow0').innerHTML=d.parts.slice(0,split).map(mkBkpBtn).join('');"
 "$('bkpRow1').innerHTML=d.parts.slice(split).map(mkBkpBtn).join('');"
 "$('rstNote').innerHTML='<b>说明：</b><code>mtd0 ~ mtd'+split+'</code>（含引导、校准配置及原厂主系统 <code>kernel1</code>）从未被改动，无需还原。若未执行过「重建 UBI」，可直接引导进入原厂；若曾执行过「重建 UBI」，展开下方列表将 <b>mtd'+firstIdx+' ~ mtd'+lastIdx+'</b> 备份直接上传即可自动写回原厂格式（无需预先处理 UBI 格式）。';"
-"if(!rstInited){rstInited=true;curRstParts=d.parts.filter(function(p){return p.idx>=firstIdx;});"
+"if(!rstInited){rstInited=true;curRstParts=d.parts.filter(function(p){return p.idx>=firstIdx&&p.idx<=lastIdx;});"
 "$('rstPanel').innerHTML='<div class=\"grp-hd\">重建 UBI 覆盖的原厂分区（请逐个选择对应备份文件，全部选齐后统一上传还原：mtd'+firstIdx+' ~ mtd'+lastIdx+'）</div>'+"
 "curRstParts.map(mkRstRow).join('')+"
 "'<div class=\"rst-foot\"><span id=\"rstCountHint\" class=\"sub\">已选择 0 / '+curRstParts.length+' 个分区备份（需全部选齐后方可点击）</span><button id=\"btnRestoreAll\" disabled onclick=\"doRestoreAll()\">上传并还原</button></div>';"

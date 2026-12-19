@@ -748,6 +748,12 @@ static int is_writable_block(uint32_t block)
 	/* Bootrom + RSA-signed U-Boot code blocks (< MTD1_ENV_START_BLK) are NEVER writable */
 	if (block < MTD1_ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
 		return 0;
+#if defined(SOC_SG350H)
+	/* GN25L95_datas (blocks 2040..2047, PON BOSA calibration) must never be
+	 * erased or written, even with restore-unlock enabled. */
+	if (block >= 2040U)
+		return 0;
+#endif
 	if (block >= MTD1_ENV_START_BLK && block < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
 		return 1;
 	if (block >= MTD6_MW_START_BLK && block < MTD6_MW_START_BLK + MTD6_MW_NR_BLKS)

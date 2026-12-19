@@ -19,6 +19,14 @@
 
 #define UBI_PART_FRONT_BLKS	MTD8_K2_NR_BLKS
 #if defined(SOC_SG350H)
+/* BootWeb image lives at "others" + 1 MiB (0x4300000): block 536, skips the
+ * OEM tag at others+0 (block 528) and stays clear of the state block at tail. */
+#define BOOTWEB_IMG_START_BLK	(MTD6_MW_START_BLK + 8U)
+#else
+#define BOOTWEB_IMG_START_BLK	MTD6_MW_START_BLK
+#endif
+#define BOOTWEB_IMG_NR_BLKS	4U
+#if defined(SOC_SG350H)
 #define UBI_PART_MIN_GOOD	1240U	/* 1336 blocks total (167 MiB), leaves margin */
 #elif defined(SOC_ZX279133)
 #define UBI_PART_MIN_GOOD	1380U
@@ -1455,9 +1463,10 @@ int bootweb_self_update(const uint8_t *img, size_t img_len, char *msg_buf, size_
 	if (validate_bootweb_uimage(img, img_len, &ih_size, msg_buf, msg_sz) != 0)
 		return -1;
 
-	/* Use only first half of mtd6 (blocks 44..47); blocks 48..51 store zxbw_state */
-	for (b = 0; b < 4U; b++) {
-		uint32_t blk = MTD6_MW_START_BLK + b;
+	/* Use only the 4 BootWeb image blocks; blocks 48..51 (or the tail block
+	 * on SG350H) store zxbw_state. */
+	for (b = 0; b < BOOTWEB_IMG_NR_BLKS; b++) {
+		uint32_t blk = BOOTWEB_IMG_START_BLK + b;
 		if (!nand_block_is_bad(blk))
 			good_blks[good_cnt++] = blk;
 	}
@@ -1554,19 +1563,9 @@ static const char G7611V2_OEM_BOOTARGS_KV[] =
 	"swiotlb=128 vid=81 pcie_pme=nomsi root=/dev/mtdblock12 ro rootfstype=jffs2 mem=512M;";
 #endif
 
-#if defined(SOC_SG350H)
-/* SG350H OEM bootargs: rdinit initramfs style, no vid/root= (from factory env) */
-static const char SG350H_OEM_BOOTARGS_KV[] =
-	"bootargs=console=ttyAMA0,115200n8 rdinit=/sbin/init ";
-#endif
-
+#if !defined(SOC_SG350H)
 static const char *get_oem_bootargs_kv(uint32_t *len_out)
 {
-#if defined(SOC_SG350H)
-	if (len_out)
-		*len_out = (uint32_t)(sizeof(SG350H_OEM_BOOTARGS_KV) - 1U);
-	return SG350H_OEM_BOOTARGS_KV;
-#else
 	if (hw_is_g7611v2()) {
 		if (len_out)
 			*len_out = (uint32_t)(sizeof(G7611V2_OEM_BOOTARGS_KV) - 1U);
@@ -1575,8 +1574,8 @@ static const char *get_oem_bootargs_kv(uint32_t *len_out)
 	if (len_out)
 		*len_out = (uint32_t)(sizeof(G7615AV5_OEM_BOOTARGS_KV) - 1U);
 	return G7615AV5_OEM_BOOTARGS_KV;
-#endif
 }
+#endif
 
 static const char *get_oem_bootcmd_fallback(void)
 {
@@ -1755,7 +1754,11 @@ static int verify_oem_part_on_flash(uint32_t start_blk)
 	uint32_t blk;
 
 	for (blk = start_blk; blk < start_blk + 8U && blk < NAND_TOTAL_BLOCKS; blk++) {
+#if defined(SOC_SG350H)
+		uint32_t i;
+#else
 		uint32_t hdr_off, base, calc, stored, i;
+#endif
 
 		if (nand_block_is_bad(blk))
 			continue;
@@ -1769,6 +1772,18 @@ static int verify_oem_part_on_flash(uint32_t start_blk)
 		    le32_r(hdr_buf + 12) != 0xaaaaaaaaU)
 			return 0;
 
+#if defined(SOC_SG350H)
+		/* SG350H (ZX279133 Star) OEM kernel header is Star-specific:
+		 * 16-byte magic + model tag "133G_STAR" at +0x90; there is no
+		 * G7615-style 204-byte CRC block. Require payload beyond 0x200. */
+		{
+			char tag[0x41];
+			bw_memcpy(tag, hdr_buf + 0x90U, 0x40U);
+			tag[0x40] = '\0';
+			if (!mem_contains(tag, 0x40U, "133G_STAR"))
+				return 0;
+		}
+#else
 		hdr_off = le32_r(hdr_buf + 16);
 		if (hdr_off > 0x400U)
 			return 0;
@@ -1778,6 +1793,7 @@ static int verify_oem_part_on_flash(uint32_t start_blk)
 		stored = le32_r(hdr_buf + base + 204U);
 		if (calc != stored)
 			return 0;
+#endif
 
 		for (i = 0x200U; i < sizeof(hdr_buf); i++) {
 			if (hdr_buf[i] != 0xffU)
@@ -2193,17 +2209,23 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 
 		if ((len >= 7U && bw_strncmp(kv, ".flags=", 7) == 0) ||
 		    (len >= 8U && bw_strncmp(kv, "oemboot=", 8) == 0) ||
-#ifdef SOC_ZX279133
-		    (len >= 9U && bw_strncmp(kv, "bootargs=", 9) == 0) ||
+#if defined(SOC_ZX279133) && !defined(SOC_SG350H)
+		    (len >= 9U && bw_strncmp(kv, "bootargs=", 9U) == 0) ||
 #else
-		    (len >= 10U && bw_strncmp(kv, "ethrotate=", 10) == 0) ||
+		    (len >= 10U && bw_strncmp(kv, "ethrotate=", 10U) == 0) ||
 #endif
-		    (len >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13) == 0))
+		    (len >= 13U && bw_strncmp(kv, "bootcmd_orig=", 13U) == 0))
 			continue;
 
-		if (len >= 8U && bw_strncmp(kv, "bootcmd=", 8) == 0) {
+		if (len >= 8U && bw_strncmp(kv, "bootcmd=", 8U) == 0) {
 			if (!wrote_bootcmd) {
-#ifdef SOC_ZX279133
+#if defined(SOC_SG350H)
+				/* SG350H: keep the original OEM bootargs entry untouched;
+				 * only restore bootcmd=zxboot. */
+				static const char zxboot_val[] = "zxboot";
+				if (env_append_pair(s_env_new, &dst_off, "bootcmd=", 8U,
+						    zxboot_val, (uint32_t)(sizeof(zxboot_val) - 1U)) != 0) {
+#elif defined(SOC_ZX279133)
 				static const char zxboot_val[] = "zxboot";
 				uint32_t bargs_len = 0U;
 				const char *bargs_kv = get_oem_bootargs_kv(&bargs_len);
@@ -2249,7 +2271,11 @@ static int uboot_env_restore_oem(char *msg_buf, size_t msg_sz)
 		}
 	}
 	if (!wrote_bootcmd) {
-#ifdef SOC_ZX279133
+#if defined(SOC_SG350H)
+		static const char zxboot_val[] = "zxboot";
+		if (env_append_pair(s_env_new, &dst_off, "bootcmd=", 8U,
+				    zxboot_val, (uint32_t)(sizeof(zxboot_val) - 1U)) != 0) {
+#elif defined(SOC_ZX279133)
 		static const char zxboot_val[] = "zxboot";
 		uint32_t bargs_len = 0U;
 		const char *bargs_kv = get_oem_bootargs_kv(&bargs_len);
@@ -2282,10 +2308,11 @@ int mtd_restore_partition(uint32_t mtd_idx, const uint8_t *img, size_t img_len,
 	const struct mtd_info_entry *tbl = get_mtd_table(&cnt);
 	int rc;
 
-	if (mtd_idx < FIRST_RESTORABLE_MTD_IDX || mtd_idx >= cnt) {
+	if (mtd_idx < FIRST_RESTORABLE_MTD_IDX || mtd_idx > LAST_RESTORABLE_MTD_IDX ||
+	    mtd_idx >= cnt) {
 		bsnprintf(msg_buf, msg_sz,
-			  "仅允许还原 mtd%u 及之后的可恢复分区（mtd0 ~ mtd%u 受保护，恢复原厂请点击下方按钮）",
-			  FIRST_RESTORABLE_MTD_IDX, FIRST_RESTORABLE_MTD_IDX - 1U);
+			  "仅允许还原 mtd%u ~ mtd%u 范围内的可恢复分区（其余分区受保护）",
+			  FIRST_RESTORABLE_MTD_IDX, LAST_RESTORABLE_MTD_IDX);
 		return -1;
 	}
 
@@ -2383,6 +2410,29 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 	if (uboot_env_restore_oem(msg_buf, msg_sz) != 0)
 		return -1;
 
+#if defined(SOC_SG350H)
+	/* SG350H: erase ONLY the BootWeb image blocks (others+0x100000) and the
+	 * state block at the tail of "others". Keep the OEM tag at others+0 and
+	 * the ZXICVID block — never wipe the whole "others" partition. */
+	for (i = 0; i < BOOTWEB_IMG_NR_BLKS; i++) {
+		uint32_t blk = BOOTWEB_IMG_START_BLK + i;
+		if (nand_block_is_bad(blk))
+			continue;
+		if (nand_erase_block(blk) != 0) {
+			bsnprintf(msg_buf, msg_sz, "清空 BootWeb 所在物理块 %u 失败", blk);
+			return -1;
+		}
+	}
+	{
+		uint32_t sblk = 0;
+		if (find_state_block(&sblk) == 0 && !nand_block_is_bad(sblk)) {
+			if (nand_erase_block(sblk) != 0) {
+				bsnprintf(msg_buf, msg_sz, "清空 BootWeb 状态块 %u 失败", sblk);
+				return -1;
+			}
+		}
+	}
+#else
 	for (i = 0; i < MTD6_MW_NR_BLKS; i++) {
 		uint32_t blk = MTD6_MW_START_BLK + i;
 		if (nand_block_is_bad(blk))
@@ -2392,6 +2442,7 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 			return -1;
 		}
 	}
+#endif
 
 	bsnprintf(msg_buf, msg_sz,
 		  "已卸载 BootWeb 并恢复原厂 U-Boot 引导（已清空 BootWeb 分区），设备正在重启进入原厂系统...");
