@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Toolless BootWeb + PonWrt Telnet installer for F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2.
+Toolless BootWeb + PonWrt Telnet installer for F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 / SG350H.
 Connects to OEM Telnet (default 192.168.1.1:23), backs up critical OEM
 partitions, optionally flashes factory-ubi.bin (F7610U only), installs
 BootWeb into mtd6, and sets the protected U-Boot env in mtd1+0xA0000.
+SG350H needs a two-stage login: pass `--su-password` for the `su` prompt.
 """
 
 import argparse
@@ -52,6 +53,15 @@ BACKUP_G7615_CT = [
     (5, "usercfg"),
     (8, "dbus"),
 ]
+BACKUP_SG350H = [
+    (1, "boot"),            # 2 MiB (U-Boot env @ +0x180000)
+    (2, "parameter_tags"),  # PON calibration
+    (3, "kernel0"),         # primary kernel
+    (4, "middleware"),      # config backup
+    (5, "usercfg"),         # user config
+    (6, "kernel1"),         # secondary kernel
+    (14, "GN25L95_datas"),  # PON PHY data (kept outside UBI)
+]
 
 
 def detect_oem_layout(mtd_txt: str) -> tuple[str, list[tuple[int, str]]]:
@@ -60,6 +70,14 @@ def detect_oem_layout(mtd_txt: str) -> tuple[str, list[tuple[int, str]]]:
         m = re.match(r'^mtd(\d+):\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+"([^"]+)"', line.strip())
         if m:
             parts[int(m.group(1))] = (int(m.group(2), 16), int(m.group(3), 16), m.group(4))
+
+    # SG350H (ZX279133 Star): has kernel0 + GN25L95_datas, no kernel2;
+    # mtd numbering follows U-Boot mtdparts order.
+    if (parts.get(3) and parts.get(3)[2] == "kernel0"
+            and parts.get(7) and parts.get(7)[2] == "others"
+            and parts.get(7)[1] == 0x600000
+            and any(p[2] == "GN25L95_datas" for p in parts.values())):
+        return "SG350H", BACKUP_SG350H
 
     if (parts.get(1) == (0x000e0000, 0x20000, "u-boot")
             and parts.get(6) == (0x00100000, 0x20000, "middleware")
@@ -167,18 +185,35 @@ class TelnetShell:
             self._pump(0.15)
         raise TimeoutError(f"Timed out waiting for {patterns!r}; buffer={self.buf[-200:]!r}")
 
-    def login(self, user: str, password: str) -> None:
+    def login(self, user: str, password: str, su_password: str = "") -> None:
         matched = self.read_until(["Login:", "login:", "# ", "$ "], timeout=10.0)
         if "ogin:" in matched:
             self.sock.sendall((user + "\n").encode())
             m2 = self.read_until(["Password:", "password:", "# ", "$ "], timeout=8.0)
             if "assword:" in m2:
                 self.sock.sendall((password + "\n").encode())
-                self.read_until(["# ", "$ "], timeout=8.0)
+                if su_password:
+                    # SG350H (and similar models) drop into a restricted shell
+                    # after the login password; `su` + a second password is
+                    # required before commands can run as root.
+                    self.escalate_root(su_password)
+                else:
+                    self.read_until(["# ", "$ "], timeout=8.0)
         self.sock.sendall(b"\n")
         time.sleep(0.2)
         self._pump(0.2)
         self.buf = ""
+
+    def escalate_root(self, su_password: str) -> None:
+        """Run `su` and supply its password to reach a root shell."""
+        time.sleep(0.4)
+        self._pump(0.4)
+        self.buf = ""
+        self.sock.sendall(b"su\n")
+        matched = self.read_until(["Password:", "password:", "# "], timeout=10.0)
+        if "assword:" in matched:
+            self.sock.sendall((su_password + "\n").encode())
+        self.read_until(["# ", "#\n"], timeout=10.0)
 
     def exec_cmd(self, cmd: str, timeout: float = 30.0) -> tuple[int, str]:
         self._cmd_seq += 1
@@ -363,11 +398,13 @@ def wait_ponwrt_up(host: str, timeout_s: float = 120.0) -> float:
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.dirname(here)
-    ap = argparse.ArgumentParser(description="Install BootWeb (and optional PonWrt UBI) on F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 via OEM Telnet")
+    ap = argparse.ArgumentParser(description="Install BootWeb (and optional PonWrt UBI) on F7610U / F4610U / F7610M0 / G7615 / HX5-FM1Pro / G7615AV5 / G7611V2 / SG350H via OEM Telnet")
     ap.add_argument("--host", default="192.168.1.1")
     ap.add_argument("--port", type=int, default=23)
     ap.add_argument("--user", default="root")
     ap.add_argument("--password", default="Zte521")
+    ap.add_argument("--su-password", default="",
+                    help="Second-stage `su` password for OEM Telnet (required on SG350H, where the login shell is not root)")
     ap.add_argument("--ubi", default="", help="Optional path to factory-ubi.bin (default: install BootWeb only)")
     ap.add_argument("--backup-dir", default=os.path.join(here, "backups"))
     ap.add_argument("--skip-backup", action="store_true")
@@ -377,10 +414,11 @@ def main() -> int:
     bootweb_uimage = os.path.join(here, "bootweb.uImage")
     bootweb_g7615_uimage = os.path.join(here, "bootweb-g7615.uImage")
     bootweb_133_uimage = os.path.join(here, "bootweb-133.uImage")
+    bootweb_sg350h_uimage = os.path.join(here, "bootweb-sg350h.uImage")
     ctl_bin = os.path.join(here, "ctl", "zx_bootweb_ctl")
     zx_recv_bin = os.path.join(repo_root, "windows-flasher", "zx_recv")
 
-    for p in (bootweb_uimage, bootweb_g7615_uimage, bootweb_133_uimage, ctl_bin, zx_recv_bin):
+    for p in (bootweb_uimage, bootweb_g7615_uimage, bootweb_133_uimage, bootweb_sg350h_uimage, ctl_bin, zx_recv_bin):
         if not os.path.isfile(p):
             print(f"ERROR: missing required file: {p}", file=sys.stderr)
             return 1
@@ -389,6 +427,7 @@ def main() -> int:
         "bootweb.uImage": open(bootweb_uimage, "rb").read(),
         "bootweb-g7615.uImage": open(bootweb_g7615_uimage, "rb").read(),
         "bootweb-133.uImage": open(bootweb_133_uimage, "rb").read(),
+        "bootweb-sg350h.uImage": open(bootweb_sg350h_uimage, "rb").read(),
     }
     ctl_data = open(ctl_bin, "rb").read()
     recv_data = open(zx_recv_bin, "rb").read()
@@ -410,17 +449,19 @@ def main() -> int:
     print(f"[1/6] Connecting OEM Telnet {args.host}:{args.port} ...")
     tn = TelnetShell(args.host, args.port)
     try:
-        tn.login(args.user, args.password)
+        tn.login(args.user, args.password, args.su_password)
         rc, mtd_txt = tn.exec_cmd("uname -n 2>/dev/null; cat /proc/cmdline 2>/dev/null; cat /proc/mtd", timeout=8.0)
         if rc != 0:
             raise RuntimeError(f"Failed reading /proc/mtd:\n{mtd_txt}")
         model, backup_list = detect_oem_layout(mtd_txt)
-        if model in ("F7610M0", "G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2") and ubi_data is not None:
+        if model in ("F7610M0", "G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2", "SG350H") and ubi_data is not None:
             raise RuntimeError(
                 f"{model} OEM mtd8 is smaller than unified UBI partition. "
                 "Please install BootWeb without --ubi, then use BootWeb Web UI ('重建 UBI') to flash PonWrt."
             )
-        if model in ("G7615AV5", "G7611V2"):
+        if model == "SG350H":
+            bw_name = "bootweb-sg350h.uImage"
+        elif model in ("G7615AV5", "G7611V2"):
             bw_name = "bootweb-133.uImage"
         elif model in ("G7615", "G7615-CT", "HX5-FM1Pro"):
             bw_name = "bootweb-g7615.uImage"
@@ -451,8 +492,12 @@ def main() -> int:
                 blob = pull_mtd_partition(tn, args.host, idx, dst)
                 print(f"  [OK] mtd{idx} ({name}): {len(blob)} B, CRC32={zlib.crc32(blob)&0xFFFFFFFF:08x}")
                 if idx == 1:
-                    exp_sz = 0x300000 if model in ("G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2") else 0xE0000
-                    code_sz = 0x280000 if model in ("G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2") else 0xA0000
+                    if model == "SG350H":
+                        exp_sz, code_sz = 0x200000, 0x180000  # boot 2 MiB, env @ +0x180000
+                    elif model in ("G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2"):
+                        exp_sz, code_sz = 0x300000, 0x280000
+                    else:
+                        exp_sz, code_sz = 0xE0000, 0xA0000
                     code_part = blob[:code_sz]
                     if len(blob) != exp_sz or code_part.count(0xFF) == len(code_part):
                         raise RuntimeError("mtd1 backup looks invalid/erased!")
@@ -472,8 +517,13 @@ def main() -> int:
         else:
             print("[4/6] Skipping mtd8 flash.")
 
-        env_off = "0x280000" if model in ("G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2") else "0xA0000"
-        bw_part_lbl = "mtd8 (dbus)" if model == "G7615-CT" else "mtd6"
+        if model == "SG350H":
+            env_off = "0x180000"
+        elif model in ("G7615", "G7615-CT", "HX5-FM1Pro", "G7615AV5", "G7611V2"):
+            env_off = "0x280000"
+        else:
+            env_off = "0xA0000"
+        bw_part_lbl = "others (mtd7)" if model == "SG350H" else ("mtd8 (dbus)" if model == "G7615-CT" else "mtd6")
         print(f"[5/6] Installing BootWeb to {bw_part_lbl} and configuring mtd1+{env_off} env ...")
         rc, out = tn.exec_cmd(f"/tmp/zx_bootweb_ctl install /tmp/{bw_name}", timeout=30.0)
         if rc != 0:
@@ -495,7 +545,7 @@ def main() -> int:
 
         tn.exec_cmd(
             "rm -f /tmp/zx_recv /tmp/zx_bootweb_ctl "
-            "/tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/send.out "
+            "/tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/send.out "
             "/upgtempfile/ponwrt-factory-ubi.bin /upgtempfile/zx_recv",
             timeout=8.0,
         )
