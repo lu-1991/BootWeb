@@ -53,12 +53,17 @@
 #define ZXBW_BOARD_G7611V2	0x60U
 #define ZXBW_BOARD_G7615_CT	0x70U
 #define ZXBW_BOARD_G7715V5	0x80U
+#define ZXBW_BOARD_SG350H	0x90U
+
+/* SG350H: BootWeb image + state in "others" (mtd7, 6 MiB); U-Boot env @ boot+0x180000 */
+#define MTD_OTHERS_SIZE_SG350H	0x600000U
+#define MTD1_ENV_OFF_SG350H	0x180000U
 
 #ifndef PONWRT_FIRMWARE
 static int is_zx279133_board(uint8_t flag)
 {
 	return flag == ZXBW_BOARD_G7615AV5 || flag == ZXBW_BOARD_G7611V2 ||
-	       flag == ZXBW_BOARD_G7715V5;
+	       flag == ZXBW_BOARD_G7715V5 || flag == ZXBW_BOARD_SG350H;
 }
 #endif
 
@@ -66,7 +71,11 @@ struct board_cfg {
 	uint8_t     board_flag;
 	uint32_t    mtd1_size;
 	uint32_t    mtd1_env_off;
+	uint32_t    env_size;   /* U-Boot env region size (128 KiB default; SG350H 512 KiB) */
+	uint32_t    env_blocks; /* env region blocks (1 default; SG350H 4) */
+	uint8_t     env_fill;   /* env unused-byte fill (0xff default; SG350H 0x00) */
 	uint32_t    mtd6_size;
+	uint32_t    img_off;   /* offset within mtd6 for BootWeb image (SG350H: 1 MiB to skip OEM tag) */
 	const char *ih_name;
 	const char *bootcmd_val;
 	const char *oem_bootcmd_fallback;
@@ -322,6 +331,48 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
 	int is_middle = 0;
 	int is_dbus = 0;
+
+	/* --- SG350H (ZX279133 Star): has kernel0, no kernel2; BootWeb -> "others" --- */
+	{
+		int mo = -1, mk0 = -1;
+		uint32_t so = 0, sk0 = 0;
+		if (find_mtd_info("kernel0", &mk0, &sk0) == 0 &&
+		    find_mtd_info("others", &mo, &so) == 0) {
+			int mb = -1;
+			uint32_t sb = 0;
+			if (find_mtd_info("boot", &mb, &sb) != 0) {
+				/* newer kernels may label it "u-boot" */
+				mb = -1;
+				if (find_mtd_info("u-boot", &mb, &sb) != 0)
+					mb = -1;
+			}
+			if (so == MTD_OTHERS_SIZE_SG350H) {
+				memset(cfg, 0, sizeof(*cfg));
+				cfg->board_flag = ZXBW_BOARD_SG350H;
+				cfg->mtd1_size = sb ? sb : MTD1_SIZE_132;
+				cfg->mtd1_env_off = MTD1_ENV_OFF_SG350H;
+				/* SG350H env is a single-copy 512 KiB region (blk12..15),
+				 * CRC covers 0x7fffc and unused bytes are 0x00-filled. */
+				cfg->env_size = 0x80000U;
+				cfg->env_blocks = 4U;
+				cfg->env_fill = 0x00U;
+				cfg->mtd6_size = so;
+				cfg->img_off = 0x100000U; /* skip OEM tag @ others+0 (ZYXIDModelInfo) */
+				cfg->ih_name = "SG350H BootWeb";
+				cfg->bootcmd_val =
+					"mw.l 0x8c000000 0; nand read 0x8e000000 0x4300000 0x40000; "
+					"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+				cfg->oem_bootcmd_fallback =
+					"setenv bootargs console=ttyAMA0,115200n8 rdinit=/sbin/init; zxboot";
+				if (mb >= 0) {
+					*mtd1_idx = mb;
+					*mtd6_idx = mo; /* BootWeb goes into "others" */
+					*mtd8_idx = -1; /* no kernel2 partition */
+					return 0;
+				}
+			}
+		}
+	}
 
 	if (find_mtd_info("u-boot", &m1, &s1) != 0 ||
 	    (s1 != MTD1_SIZE_131 && s1 != MTD1_SIZE_132)) {
@@ -697,7 +748,7 @@ static int check_bootweb_installed(int mtd6_idx, const struct board_cfg *cfg)
 	fd = open(dev, O_RDONLY);
 	if (fd < 0)
 		return 0;
-	for (uint32_t off = 0; off < cfg->mtd6_size / 2U; off += MTD_BLOCK_SIZE) {
+	for (uint32_t off = cfg->img_off; off < cfg->mtd6_size / 2U; off += MTD_BLOCK_SIZE) {
 		if (is_bad_block(fd, off))
 			continue;
 		if (read_exact(fd, (off_t)off, hdr, sizeof(hdr)) == 0 &&
@@ -778,8 +829,9 @@ struct kv_pair {
 
 static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 {
+	uint32_t env_size = cfg->env_size;
 	uint32_t stored_crc = le32_r(env_blk);
-	uint32_t calc_crc = crc32_ieee(env_blk + 4, MTD1_ENV_SIZE - 4);
+	uint32_t calc_crc = crc32_ieee(env_blk + 4, env_size - 4);
 	if (stored_crc != calc_crc) {
 		fprintf(stderr, "Error: U-Boot env CRC mismatch (0x%08x != 0x%08x)!\n",
 			stored_crc, calc_crc);
@@ -789,7 +841,7 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 	struct kv_pair kvs[96];
 	int nkv = 0;
 	const char *p = (const char *)(env_blk + 4);
-	const char *end = (const char *)(env_blk + MTD1_ENV_SIZE);
+	const char *end = (const char *)(env_blk + env_size);
 
 	while (p < end && *p != '\0' && (uint8_t)*p != 0xffU && nkv < 96) {
 		const char *eq = strchr(p, '=');
@@ -879,20 +931,20 @@ static int update_env_block(uint8_t *env_blk, const struct board_cfg *cfg)
 		kvs[bootcmd_idx] = tmp;
 	}
 
-	memset(env_blk, 0xff, MTD1_ENV_SIZE);
+	memset(env_blk, cfg->env_fill, env_size);
 	size_t off = 4;
 	for (int i = 0; i < nkv; i++) {
 		size_t need = strlen(kvs[i].key) + 1 + strlen(kvs[i].val) + 1;
-		if (off + need + 1 >= MTD1_ENV_SIZE) {
+		if (off + need + 1 >= env_size) {
 			fprintf(stderr, "Error: env overflow\n");
 			return -1;
 		}
-		int w = snprintf((char *)(env_blk + off), MTD1_ENV_SIZE - off,
+		int w = snprintf((char *)(env_blk + off), env_size - off,
 				 "%s=%s", kvs[i].key, kvs[i].val);
 		off += (size_t)w + 1;
 	}
 	env_blk[off] = '\0';
-	le32_w(env_blk, crc32_ieee(env_blk + 4, MTD1_ENV_SIZE - 4));
+	le32_w(env_blk, crc32_ieee(env_blk + 4, env_size - 4));
 	return 0;
 }
 #endif
@@ -958,7 +1010,7 @@ static int write_bootweb_image(int mtd6_idx, const struct board_cfg *cfg,
 	}
 
 	size_t left = padded_len, img_off = 0;
-	uint32_t cur_blk_off = 0;
+	uint32_t cur_blk_off = cfg->img_off;
 	while (left > 0 && cur_blk_off < cfg->mtd6_size / 2U) {
 		if (is_bad_block(fd6, cur_blk_off)) {
 			cur_blk_off += MTD_BLOCK_SIZE;
@@ -1027,8 +1079,62 @@ static int cmd_update_bootweb(int mtd6_idx, const char *img_path,
 }
 
 #ifndef PONWRT_FIRMWARE
-static int verify_oem_kernel1_intact(void)
+static int verify_oem_kernel1_intact(const struct board_cfg *cfg)
 {
+	if (cfg->board_flag == ZXBW_BOARD_SG350H) {
+		/* SG350H (ZX279133 Star) OEM kernel header is Star-specific:
+		 * 16-byte magic, model tag "133G_STAR" at +0x90, no G7615-style
+		 * 204-byte CRC block. Just verify the header and payload exist. */
+		int mk = -1;
+		uint32_t sk = 0;
+		char devk[32];
+		int fdk, kok = 0;
+		uint8_t kbuf[4096];
+
+		if (find_mtd_info("kernel1", &mk, &sk) != 0 || sk < MTD_BLOCK_SIZE) {
+			fprintf(stderr, "Error: valid 'kernel1' partition not found (sz=0x%x)\n", sk);
+			return -1;
+		}
+		snprintf(devk, sizeof(devk), "/dev/mtd%d", mk);
+		fdk = open(devk, O_RDONLY);
+		if (fdk < 0) {
+			perror("open kernel1 ro");
+			return -1;
+		}
+		for (uint32_t blk = 0; blk < 8U && (blk * MTD_BLOCK_SIZE) < sk; blk++) {
+			uint32_t off = blk * MTD_BLOCK_SIZE;
+			if (is_bad_block(fdk, off))
+				continue;
+			if (read_exact(fdk, (off_t)off, kbuf, sizeof(kbuf)) == 0 &&
+			    le32_r(kbuf + 0) == 0x99999999U &&
+			    le32_r(kbuf + 4) == 0x44444444U &&
+			    le32_r(kbuf + 8) == 0x55555555U &&
+			    le32_r(kbuf + 12) == 0xaaaaaaaaU) {
+				char tag[0x41];
+				memcpy(tag, kbuf + 0x90, 0x40);
+				tag[0x40] = '\0';
+				if (strstr(tag, "133G_STAR") != NULL) {
+					for (size_t i = 0x200U; i < sizeof(kbuf); i++) {
+						if (kbuf[i] != 0xffU) {
+							kok = 1;
+							break;
+						}
+					}
+				}
+			}
+			break;
+		}
+		close(fdk);
+		if (!kok) {
+			fprintf(stderr,
+				"Error: OEM kernel1 (%s) 133G_STAR header invalid; refusing install to protect U-Boot boot chain.\n",
+				devk);
+			return -1;
+		}
+		printf("[OK] Verified OEM kernel1 (%s) 133G_STAR header intact.\n", devk);
+		return 0;
+	}
+
 	FILE *fp = fopen("/proc/csp/versionstates", "r");
 	char line[256];
 	unsigned int v1 = 0;
@@ -1151,7 +1257,7 @@ static void unmount_mtd6_if_mounted(int mtd6_idx)
 static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		       const struct board_cfg *cfg)
 {
-	if (verify_oem_kernel1_intact() != 0)
+	if (verify_oem_kernel1_intact(cfg) != 0)
 		return 1;
 
 	unmount_mtd6_if_mounted(mtd6_idx);
@@ -1183,13 +1289,23 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 		free(mtd1_post);
 		return 1;
 	}
-	if (is_bad_block(fd1, cfg->mtd1_env_off)) {
-		fprintf(stderr, "Error: %s env block @ 0x%x is marked bad!\n",
-			dev1, cfg->mtd1_env_off);
+	if (cfg->mtd1_env_off + cfg->env_size > cfg->mtd1_size) {
+		fprintf(stderr, "Error: env region (0x%x+0x%x) exceeds %s size 0x%x\n",
+			cfg->mtd1_env_off, cfg->env_size, dev1, cfg->mtd1_size);
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
 		return 1;
+	}
+	for (uint32_t b = 0; b < cfg->env_blocks; b++) {
+		if (is_bad_block(fd1, cfg->mtd1_env_off + b * MTD_BLOCK_SIZE)) {
+			fprintf(stderr, "Error: %s env block @ 0x%x is marked bad!\n",
+				dev1, cfg->mtd1_env_off + b * MTD_BLOCK_SIZE);
+			close(fd1);
+			free(mtd1_buf);
+			free(mtd1_post);
+			return 1;
+		}
 	}
 	uint32_t pre_code_crc = crc32_ieee(mtd1_buf, cfg->mtd1_env_off);
 
@@ -1227,18 +1343,41 @@ static int cmd_install(int mtd1_idx, int mtd6_idx, const char *img_path,
 	}
 	printf("[OK] Initialized ZXBW state in %s (mode=bootweb).\n", dev6);
 
-	/* 4. Update ONLY env block and verify code area before env_off is untouched */
-	uint8_t new_env[MTD1_ENV_SIZE];
-	memcpy(new_env, mtd1_buf + cfg->mtd1_env_off, MTD1_ENV_SIZE);
-	if (update_env_block(new_env, cfg) != 0) {
+	/* 4. Update ONLY env region and verify code area before env_off is untouched */
+	uint8_t *new_env = malloc(cfg->env_size);
+	uint8_t *verify_env = malloc(cfg->env_size);
+	if (!new_env || !verify_env) {
+		free(new_env);
+		free(verify_env);
 		close(fd1);
 		free(mtd1_buf);
 		free(mtd1_post);
 		return 1;
 	}
-	if (erase_block(fd1, cfg->mtd1_env_off) != 0 ||
-	    write_exact(fd1, (off_t)cfg->mtd1_env_off, new_env, MTD1_ENV_SIZE) != 0 ||
-	    read_exact(fd1, 0, mtd1_post, cfg->mtd1_size) != 0) {
+	memcpy(new_env, mtd1_buf + cfg->mtd1_env_off, cfg->env_size);
+	if (update_env_block(new_env, cfg) != 0) {
+		free(new_env);
+		free(verify_env);
+		close(fd1);
+		free(mtd1_buf);
+		free(mtd1_post);
+		return 1;
+	}
+	int env_ok = 1;
+	for (uint32_t b = 0; b < cfg->env_blocks && env_ok; b++) {
+		if (erase_block(fd1, cfg->mtd1_env_off + b * MTD_BLOCK_SIZE) != 0)
+			env_ok = 0;
+	}
+	if (env_ok &&
+	    write_exact(fd1, (off_t)cfg->mtd1_env_off, new_env, cfg->env_size) != 0)
+		env_ok = 0;
+	if (env_ok &&
+	    (read_exact(fd1, (off_t)cfg->mtd1_env_off, verify_env, cfg->env_size) != 0 ||
+	     memcmp(new_env, verify_env, cfg->env_size) != 0))
+		env_ok = 0;
+	free(new_env);
+	free(verify_env);
+	if (!env_ok || read_exact(fd1, 0, mtd1_post, cfg->mtd1_size) != 0) {
 		fprintf(stderr, "Error: failed updating env block in %s!\n", dev1);
 		close(fd1);
 		free(mtd1_buf);
@@ -1363,6 +1502,11 @@ int main(int argc, char **argv)
 	if (detect_device_mtd(&mtd1_idx, &mtd6_idx, &mtd8_idx, &cfg) != 0)
 		return 1;
 	(void)mtd8_idx;
+	if (cfg.env_size == 0U) {
+		cfg.env_size = MTD1_ENV_SIZE;
+		cfg.env_blocks = 1U;
+		cfg.env_fill = 0xffU;
+	}
 
 	if (argc < 2 || strcmp(argv[1], "status") == 0)
 		return cmd_status(mtd6_idx, &cfg);
