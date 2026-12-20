@@ -1256,6 +1256,12 @@ static void zx_eth_hw_init(const uint8_t mac[6])
 	if (hw_is_g7611v2()) {
 		g_np_port[0] = 1; g_np_port[1] = 2; g_np_port[2] = 3; g_np_port[3] = 4;
 		g_phy_addr[0] = 10; g_phy_addr[1] = 11; g_phy_addr[2] = 12; g_phy_addr[3] = 13;
+	} else if (hw_is_sg350h()) {
+		/* SG350H: LAN2..4 = SMAC1..3 + internal GEPHY 11..13 on MDIO0
+		 * (same as G7615AV5); LAN1 is a 2.5G port on XMAC0 + UNI SerDes
+		 * with an external GPY211C on MDIO1 (0x14f02000, phy 7). */
+		g_np_port[0] = 5; g_np_port[1] = 2; g_np_port[2] = 3; g_np_port[3] = 4;
+		g_phy_addr[0] = 1; g_phy_addr[1] = 11; g_phy_addr[2] = 12; g_phy_addr[3] = 13;
 	} else {
 		g_np_port[0] = 5; g_np_port[1] = 2; g_np_port[2] = 3; g_np_port[3] = 4;
 		g_phy_addr[0] = 1; g_phy_addr[1] = 11; g_phy_addr[2] = 12; g_phy_addr[3] = 13;
@@ -1263,6 +1269,39 @@ static void zx_eth_hw_init(const uint8_t mac[6])
 
 	g_has_chip201 = 0;
 	g_lan1_sds_mode = -1;
+	if (hw_is_sg350h()) {
+		/* SG350H: bring up LAN2..4 (internal GEPHY 11..13) only.  There
+		 * is no Chip_201 companion chip and no RTL8221B here, so do not
+		 * toggle GPIO_PHY_RST/GPIO_CHIP201_RST (those pads belong to the
+		 * SSP0/NAND area on SG350H) and skip chip201_init().  LAN1 2.5G
+		 * (XMAC0 + UNI SerDes + GPY211C) is intentionally left down. */
+		for (i = 1U; i < BW_NR_PORTS; i++) {
+			smac_init_port((int)i);
+			g_phy_state[i] = -1;
+		}
+		g_phy_state[0] = -1;
+
+		/* Enable SIPC TX+RX+clk */
+		nppt_w(0x04000U, 3U);
+
+		/* Configure + wake internal GEPHYs (11, 12, 13): same 1000M
+		 * register set the G7615AV5 branch applies to the internal
+		 * GEPHYs, then restart autoneg.  Without 0x10/0x11/0x18 the
+		 * PHY can settle on 100M instead of 1000M. */
+		for (i = 1U; i < BW_NR_PORTS; i++) {
+			int bmcr;
+			mdio_write_reg(g_phy_addr[i], 0x10, 0xb640U);
+			mdio_write_reg(g_phy_addr[i], 0x11, 0x18U);
+			mdio_write_reg(g_phy_addr[i], 0x18, 0x0005U);
+			mdio_read_reg(g_phy_addr[i], 0x19);
+			bmcr = mdio_read_reg(g_phy_addr[i], 0x00);
+			if (bmcr >= 0)
+				mdio_write_reg(g_phy_addr[i], 0x00,
+					       (uint16_t)(((uint32_t)bmcr & ~0x0800U) | 0x1200U));
+		}
+		phy_poll_once();
+		return;
+	}
 	if (hw_is_g7611v2()) {
 		for (i = 0U; i < BW_NR_PORTS; i++) {
 			smac_init_port((int)i);

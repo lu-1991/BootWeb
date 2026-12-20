@@ -67,6 +67,21 @@
 #define GPIO_G7611V2_LED_WAN	28U	/* gpio1.12 */
 #define GPIO_G7611V2_LED_WLAN	29U	/* gpio1.13 */
 
+#if defined(SOC_SG350H)
+/* SG350H direct GPIOs (ZX279133 pinctrl, different pads from G7615AV5):
+ *   Reset  gpio0.0  = p0-14 (pinmux 0x10e20000[30:29] = 1)
+ *   POWER  gpio0.13 = p0-12 (pinmux 0x10e20000[26:25] = 3)
+ *   NET    gpio1.8  = p1-9  (pinmux 0x10e20004[24:23] = 2)
+ *   LOS    gpio2.2  = p2-5  (pinmux 0x10e20008[7]    = 1)
+ *   PON    gpio3.15 = p4-3  (pinmux 0x10e20010[5]    = 1)
+ * All LEDs active-low. */
+#define GPIO_SG350H_BTN_RESET	0U
+#define GPIO_SG350H_LED_POWER	13U
+#define GPIO_SG350H_LED_NET	24U
+#define GPIO_SG350H_LED_LOS	34U
+#define GPIO_SG350H_LED_PON	63U
+#endif
+
 #define SSP0_BASE		0x14f05000UL
 #define PPS_BASE		0x18000000UL
 #define SERDES_BASE		0x16100000UL
@@ -101,8 +116,62 @@
 #define NAND_BLOCK_SIZE		(NAND_PAGE_SIZE * NAND_PAGES_PER_BLK)
 #define NAND_TOTAL_BLOCKS	2048U
 
+/* U-Boot environment region geometry.
+ * SG350H: single-copy 512 KiB env at 0x180000 (blk12..15). CRC covers the
+ *         whole 0x7fffc bytes (4-byte CRC header at start); unused bytes are
+ *         zero-filled, NOT 0xFF. U-Boot reads it with nand_read_skip_bad, so
+ *         good blocks must be compacted on both read and write.
+ * Others: 128 KiB env block + bad-block spares. CRC covers 0x1fffc bytes;
+ *         unused bytes are 0xFF, and only the single logical block is written. */
+#if defined(SOC_SG350H)
+#define ENV_REGION_SIZE		(4U * NAND_BLOCK_SIZE)	/* 0x80000 = 512 KiB */
+#define ENV_REGION_BLOCKS	4U
+#define ENV_FILL_BYTE		0x00U
+#else
+#define ENV_REGION_SIZE		NAND_BLOCK_SIZE		/* 0x20000 = 128 KiB */
+#define ENV_REGION_BLOCKS	1U
+#define ENV_FILL_BYTE		0xFFU
+#endif
+#define ENV_CRC_LEN		(ENV_REGION_SIZE - 4U)
+#define ENV_PAGES		(ENV_REGION_SIZE / NAND_PAGE_SIZE)
+
 /* Partition boundaries (128 KiB block indices) */
-#if defined(SOC_ZX279133)
+#if defined(SOC_SG350H)
+/* SG350H (ZX279133 SoC, Star platform) — U-Boot env mtdparts layout.
+ * mtd numbering follows U-Boot mtdparts order (NOT physical address order):
+ *   mtd1 boot 0x0(2M) | mtd2 parameter_tags 0x4800000(4M) | mtd3 kernel0 0x200000(32M)
+ *   mtd4 middleware 0x5400000(4M) | mtd5 usercfg 0x4c00000(8M) | mtd6 kernel1 0x2200000(32M)
+ *   mtd7 others 0x4200000(6M; +0 OEM tag/ZYXIDModelInfo kept, BootWeb image @ +0x100000, state @ tail)
+ *   mtd8 wlan 0x5800000(4M) | mtd9 phoneapp0 | mtd10 osgi0 | mtd11 plugin_data
+ *   mtd12 osgi1 | mtd13 phoneapp1 | mtd14 GN25L95_datas 0xff00000(1M, kept)
+ * UBI = mtd8 wlan .. mtd13 plugin_data = blocks 704..2039 (167 MiB).
+ */
+#define BOOTWEB_IH_NAME		"SG350H BootWeb"
+#define BOOTWEB_IH_NAME_LEN	14U
+
+#define MTD1_UBOOT_START_BLK	0U
+#define MTD1_UBOOT_NR_BLKS	16U	/* 0x00000000..0x00200000 = boot 2 MiB */
+#define MTD1_ENV_START_BLK	12U	/* 0x00180000 = boot 末块 (U-Boot env) */
+#define MTD1_ENV_NR_BLKS	4U	/* block 12 + spares 13..15 */
+
+#define MTD3_PTAG_START_BLK	576U	/* 0x04800000 parameter_tags */
+#define MTD3_PTAG_NR_BLKS	32U	/* 4 MiB */
+
+/* BootWeb image + state live in "others" (mtd7, blk528, 6 MiB, empty on OEM) */
+#define MTD6_MW_START_BLK	528U	/* 0x04200000 others */
+#define MTD6_MW_NR_BLKS		48U	/* 0x00600000 = 6 MiB */
+
+#define KERNEL1_START_BLK	272U	/* 0x02200000 kernel1 (OEM FIT header check) */
+#define FIRST_RESTORABLE_MTD_IDX 7U	/* g_mtd_table_sg350h[7] = mtd8 wlan = UBI start */
+#define LAST_RESTORABLE_MTD_IDX	12U	/* g_mtd_table_sg350h[12] = mtd13 plugin_data (GN25L95 kept) */
+
+#define MTD8_K2_START_BLK	704U	/* 0x05800000 wlan = UBI start */
+#define MTD8_K2_NR_BLKS		32U	/* 0x00400000 = 4 MiB (wlan front part) */
+
+#define UBI_PART_START_BLK	704U	/* 0x05800000 */
+#define UBI_PART_NR_BLKS	1336U	/* 0x0a700000 = 167 MiB (blocks 704..2039) */
+#define UBI_PART_MAX_BLKS	UBI_PART_NR_BLKS
+#elif defined(SOC_ZX279133)
 #define BOOTWEB_IH_NAME		"ZX133 BootWeb"
 #define BOOTWEB_IH_NAME_LEN	13U
 
@@ -119,6 +188,7 @@
 
 #define KERNEL1_START_BLK	184U	/* 0x01700000 */
 #define FIRST_RESTORABLE_MTD_IDX 7U	/* kernel2..plugin_data in g_mtd_table_g7615av5 */
+#define LAST_RESTORABLE_MTD_IDX	10U
 
 #define MTD8_K2_START_BLK	568U	/* 0x04700000 */
 #define MTD8_K2_NR_BLKS		384U	/* 0x03000000 = 48 MiB */
@@ -143,6 +213,7 @@
 
 #define KERNEL1_START_BLK	184U	/* 0x01700000 */
 #define FIRST_RESTORABLE_MTD_IDX 7U	/* kernel2..plugin_data in g_mtd_table_g7615 / g_mtd_table_g7615_ct */
+#define LAST_RESTORABLE_MTD_IDX	10U
 
 #define MTD8_K2_START_BLK	(hw_is_g7615_ct() ? 568U : 504U)	/* CT: 0x04700000, CMCC/HX5: 0x03f00000 */
 #define MTD8_K2_NR_BLKS		(hw_is_g7615_ct() ? 384U : 320U)	/* CT: 48 MiB, CMCC/HX5: 40 MiB */
@@ -167,6 +238,7 @@
 
 #define KERNEL1_START_BLK	52U	/* 0x00680000 */
 #define FIRST_RESTORABLE_MTD_IDX 8U	/* kernel2..end in g_mtd_table_f7610u/f7610m0 */
+#define LAST_RESTORABLE_MTD_IDX	12U
 
 #define MTD8_K2_START_BLK	436U	/* 0x3680000 */
 #define MTD8_K2_NR_BLKS		384U	/* 0x3000000 = 48 MiB */
@@ -196,6 +268,7 @@
 #define ZXBW_BOARD_G7611V2	0x60U
 #define ZXBW_BOARD_G7615_CT	0x70U
 #define ZXBW_BOARD_G7715V5	0x80U
+#define ZXBW_BOARD_SG350H	0x90U
 
 struct zxbw_state {
 	uint32_t magic;
@@ -324,6 +397,7 @@ int hw_is_hx5_fm1pro(void);
 int hw_is_g7611v2(void);
 int hw_is_g7715v5(void);
 int hw_is_g7615_ct(void);
+int hw_is_sg350h(void);
 const char *hw_get_model_name(void);
 
 /* UBI & Flash manager (ubi_flash.c) */

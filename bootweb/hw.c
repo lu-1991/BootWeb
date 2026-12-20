@@ -315,12 +315,61 @@ static void gpio_set_dir_in(uint32_t pin)
 	mmio_w32(GPIO_DIR(b), mmio_r32(GPIO_DIR(b)) & ~m);
 }
 
+#if defined(SOC_SG350H)
+static uint8_t g_sg350h_btn_ok;
+
+/* Read-modify-write one pin's mux field in the ZX279133 pinmux block
+ * (0x10e20000 + bank*4; see zx279133 pinctrl driver). */
+static void pinmux_set_field(uint32_t bank_off, uint32_t shift,
+			     uint32_t width, uint32_t val)
+{
+	uint32_t addr = PINMUX1_BASE + bank_off;
+	uint32_t v = mmio_r32(addr);
+	uint32_t mask = ((1U << width) - 1U) << shift;
+
+	mmio_w32(addr, (v & ~mask) | ((val << shift) & mask));
+}
+#endif
+
 void gpio_init(void)
 {
 	size_t i;
 
 #if defined(SOC_ZX279133)
 	mmio_w32(TOPCRM_BASE + 0x38U, mmio_r32(TOPCRM_BASE + 0x38U) | (3U << 15));
+#if defined(SOC_SG350H)
+	/* SG350H: NEVER write the G7615AV5 pinmux table here.  On this board
+	 * p3-9..12 / p4-0..1 are the parallel Denali NAND bus (SPIFC on
+	 * G7615AV5), p2-0..1 is MDIO1 (GPY211C), and p1-8 / p2-5 etc. are the
+	 * front LEDs.  The G7615AV5 table switches the NAND pads to SPIFC and
+	 * MDIO1 to GPIO, which makes every NAND page read time out and kills
+	 * LAN1.  OEM U-Boot has already configured the pinmux we need, so only
+	 * claim the Reset key and the four LED pads (read-modify-write). */
+	{
+		uint32_t mux;
+
+		/* Reset key: p0-14 = gpio0.0, field [30:29] -> 1 (GPIO).
+		 * Vendor U-Boot leaves this field at 0; claim it and verify. */
+		mux = mmio_r32(PINMUX1_BASE + 0x00U);
+		mux = (mux & ~0x60000000U) | 0x20000000U;
+		mmio_w32(PINMUX1_BASE + 0x00U, mux);
+		g_sg350h_btn_ok =
+			(((mmio_r32(PINMUX1_BASE + 0x00U) >> 29) & 3U) == 1U);
+		if (g_sg350h_btn_ok)
+			gpio_set_dir_in(GPIO_SG350H_BTN_RESET);
+
+		/* LED pads -> GPIO function (active-low) */
+		pinmux_set_field(0x00U, 25U, 2U, 3U);	/* p0-12 gpio0.13 POWER */
+		pinmux_set_field(0x04U, 23U, 2U, 2U);	/* p1-9  gpio1.8  NET */
+		pinmux_set_field(0x08U, 7U, 1U, 1U);	/* p2-5  gpio2.2  LOS */
+		pinmux_set_field(0x10U, 5U, 1U, 1U);	/* p4-3  gpio3.15 PON */
+		gpio_set_output(GPIO_SG350H_LED_POWER, 0);	/* on */
+		gpio_set_output(GPIO_SG350H_LED_NET, 1);
+		gpio_set_output(GPIO_SG350H_LED_LOS, 1);
+		gpio_set_output(GPIO_SG350H_LED_PON, 1);
+		return;
+	}
+#endif
 	if (hw_is_g7611v2()) {
 		static const uint32_t pinmux1_g7611v2[6] = {
 			0x3e00c8e3U, 0x012db018U, 0x00fdd7efU,
@@ -398,6 +447,14 @@ int gpio_get(uint32_t pin)
 
 int recovery_button_pressed(void)
 {
+#if defined(SOC_SG350H)
+	/* SG350H has a single Reset key on gpio0.0 (pinctrl pin14, active-low).
+	 * Reading is only valid when the pinmux field was claimed and DIR is
+	 * input; gpio_init() takes care of both. */
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG350H_BTN_RESET) == 0)
+		return (int)GPIO_SG350H_BTN_RESET;
+	return -1;
+#else
 #if defined(SOC_ZX279133)
 	if (hw_is_g7611v2()) {
 		if (gpio_get(GPIO_G7611V2_BTN_RESET) == 0)
@@ -416,6 +473,7 @@ int recovery_button_pressed(void)
 	if (gpio_get(GPIO_BTN_LED) == 0)
 		return (int)GPIO_BTN_LED;
 	return -1;
+#endif
 }
 
 void gpio_set_output(uint32_t pin, int high)
@@ -431,6 +489,27 @@ void gpio_set_output(uint32_t pin, int high)
 
 void led_set(uint32_t pin, int on)
 {
+#if defined(SOC_SG350H)
+	/* SG350H front-panel LEDs: direct GPIOs, active-low.  Map the generic
+	 * BootWeb LED roles onto the four real lamps; WiFi/expander roles are
+	 * not wired on this board. */
+	{
+		uint32_t mapped;
+
+		if (pin == GPIO_LED_POWER)
+			mapped = GPIO_SG350H_LED_POWER;
+		else if (pin == GPIO_LED_FAULT || pin == GPIO_LED_LOS)
+			mapped = GPIO_SG350H_LED_LOS;
+		else if (pin == GPIO_LED_PON)
+			mapped = GPIO_SG350H_LED_PON;
+		else if (pin == GPIO_LED_WAN)
+			mapped = GPIO_SG350H_LED_NET;
+		else
+			return;
+		gpio_set_output(mapped, on ? 0 : 1);
+		return;
+	}
+#else
 #ifdef SOC_ZX279133
 	if (hw_is_g7611v2()) {
 		uint32_t mapped = pin;
@@ -474,6 +553,7 @@ void led_set(uint32_t pin, int on)
 #endif
 	/* LEDs are active-low */
 	gpio_set_output(pin, on ? 0 : 1);
+#endif
 }
 
 void soc_reset(void)
@@ -597,6 +677,7 @@ void sha1_sum(const void *data, size_t len, uint8_t out[20])
 		be32_w(out + i * 4U, state[i]);
 }
 
+#if !defined(SOC_SG350H)
 /* ---------- SPIFC + SPI-NAND ---------- */
 #define SPIFC_START		(SPIFC_BASE + 0x04U)
 #define SPIFC_ENABLE		(SPIFC_BASE + 0x08U)
@@ -735,6 +816,7 @@ static int spinand_load_page_to_cache(uint32_t page_idx, uint8_t *status_out)
 		return -1;
 	return spinand_wait_ready(status_out);
 }
+#endif
 
 static int g_allow_mtd_restore_write;
 
@@ -748,6 +830,12 @@ static int is_writable_block(uint32_t block)
 	/* Bootrom + RSA-signed U-Boot code blocks (< MTD1_ENV_START_BLK) are NEVER writable */
 	if (block < MTD1_ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
 		return 0;
+#if defined(SOC_SG350H)
+	/* GN25L95_datas (blocks 2040..2047, PON BOSA calibration) must never be
+	 * erased or written, even with restore-unlock enabled. */
+	if (block >= 2040U)
+		return 0;
+#endif
 	if (block >= MTD1_ENV_START_BLK && block < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
 		return 1;
 	if (block >= MTD6_MW_START_BLK && block < MTD6_MW_START_BLK + MTD6_MW_NR_BLKS)
@@ -760,6 +848,628 @@ static int is_writable_block(uint32_t block)
 	return 0;
 }
 
+#if defined(SOC_SG350H)
+/* ---------- ZX279133 Denali parallel NAND (SG350H) ----------
+ * SG350H uses the ZXIC Denali NAND controller at 0x01000000 (register
+ * interface) with its command/data interface at 0x01080000.  The flash is a
+ * raw 8-bit parallel SLC NAND (Toshiba TC58BVG1S3HTA00: 2 KiB page + 64 B OOB,
+ * 128 KiB erase block), NOT SPI-NAND, so the SPIFC driver used on the other
+ * ZX279133 boards cannot talk to it.
+ *
+ * Controller setup mirrors the mainline Linux "denali" driver plus the ZXIC
+ * quirks (no DMA, hardware ECC fixup, ECC geometry 512 B step / 4-bit BCH /
+ * 8 ECC bytes per step, 2 OOB bytes skipped for the bad-block marker).  OEM
+ * U-Boot has already clocked and timed the controller; nand_init() only
+ * reports the timing registers and restores known-good OEM values if the
+ * controller came out of reset unprogrammed.
+ */
+#define DN_REG_BASE			0x01000000UL
+#define DN_HOST_BASE			0x01080000UL
+
+#define DN_REG_DEVICE_RESET		0x000U
+#define DN_REG_TRANSFER_SPARE		0x010U
+#define DN_REG_RB_PIN_ENABLED		0x060U
+#define DN_REG_CHIP_EN_DONT_CARE	0x0d0U
+#define DN_REG_ECC_ENABLE		0x0e0U
+#define DN_REG_GLOBAL_INT_EN		0x0f0U
+/* Bus timing registers (standard Denali layout, see mainline denali.h). */
+#define DN_REG_TWHR2_AND_WE_2_RE	0x100U
+#define DN_REG_TCWAW_AND_ADDR_2_DATA	0x110U
+#define DN_REG_RE_2_WE			0x120U
+#define DN_REG_ACC_CLKS			0x130U
+#define DN_REG_PAGES_PER_BLOCK		0x150U
+#define DN_REG_DEVICE_WIDTH		0x160U
+#define DN_REG_DEVICE_MAIN_SIZE		0x170U
+#define DN_REG_DEVICE_SPARE_SIZE	0x180U
+#define DN_REG_TWO_ROW_ADDR_CYCLES	0x190U
+#define DN_REG_ECC_CORRECTION		0x1b0U
+#define DN_REG_RDWR_EN_LO_CNT		0x1f0U
+#define DN_REG_RDWR_EN_HI_CNT		0x200U
+#define DN_REG_CS_SETUP_CNT		0x220U
+#define DN_REG_SPARE_AREA_SKIP		0x230U
+#define DN_REG_SPARE_AREA_MARKER	0x240U
+#define DN_REG_DEVICES_CONNECTED	0x250U
+#define DN_REG_WRITE_PROTECT		0x280U
+#define DN_REG_RE_2_RE			0x290U
+#define DN_REG_REVISION			0x370U
+
+#define DN_WE_2_RE_MASK			0x3fU	/* TWHR2_AND_WE_2_RE[5:0] */
+#define DN_ADDR_2_DATA_MASK		0x3fU	/* [5:0], fits old and new IP */
+#define DN_RE_2_WE_MASK			0x3fU
+#define DN_ACC_CLKS_MASK		0x0fU
+#define DN_RDWR_EN_LO_MASK		0x1fU
+#define DN_RDWR_EN_HI_MASK		0x1fU
+#define DN_CS_SETUP_MASK		0x1fU
+#define DN_RE_2_RE_MASK			0x3fU
+#define DN_REG_FEATURES			0x3f0U
+#define DN_REG_INTR_STATUS(b)		(0x410U + (uint32_t)(b) * 0x50U)
+#define DN_REG_INTR_EN(b)		(0x420U + (uint32_t)(b) * 0x50U)
+#define DN_REG_CFG_DATA_BLOCK		0x6b0U
+#define DN_REG_CFG_LAST_DATA_BLOCK	0x6c0U
+#define DN_REG_CFG_NUM_DATA_BLOCKS	0x6d0U
+
+#define DN_INTR_ECC_UNCOR		(1U << 0)
+#define DN_INTR_TIME_OUT		(1U << 3)
+#define DN_INTR_PROGRAM_FAIL		(1U << 4)
+#define DN_INTR_ERASE_FAIL		(1U << 5)
+#define DN_INTR_PROGRAM_COMP		(1U << 7)
+#define DN_INTR_ERASE_COMP		(1U << 8)
+#define DN_INTR_LOCKED_BLK		(1U << 10)
+#define DN_INTR_INT_ACT			(1U << 12)
+#define DN_INTR_PAGE_XFER_INC		(1U << 15)
+#define DN_INTR_ERASED_PAGE		(1U << 16)
+
+#define DN_MAP01			(1U << 26)
+#define DN_MAP10			(2U << 26)
+#define DN_MAP11			(3U << 26)
+#define DN_MAP11_CMD			(DN_MAP11 | 0U)
+#define DN_MAP11_ADDR			(DN_MAP11 | 1U)
+#define DN_MAP11_DATA			(DN_MAP11 | 2U)
+#define DN_ERASE_CMD			0x01U
+
+#define DN_PAGE_SIZE			2048U
+#define DN_OOB_SIZE			64U
+#define DN_PAGES_PER_BLK		64U
+#define DN_ECC_STEPS			4U
+#define DN_ECC_STEP_SIZE		512U
+
+static uint8_t g_dn_indexed;
+static uint8_t g_dn_nbanks;
+static uint8_t g_dn_ready;
+static uint8_t g_dn_selected;		/* dn_select() geometry already programmed */
+static uint8_t g_dn_ecc_state = 0xffU;	/* cached DN_REG_ECC_ENABLE value */
+static uint8_t g_dn_spare_state = 0xffU;	/* cached DN_REG_TRANSFER_SPARE value */
+
+/* Throughput accounting (milliseconds per op type).  The Denali path is pure
+ * PIO, so a periodic summary next to the rebuild progress shows whether the
+ * time goes into NAND array waits (erase/program/load) or into controller and
+ * PIO overhead.  Printed every DN_TIMING_WINDOW operations. */
+#define DN_TIMING_WINDOW		256U
+static uint32_t g_dn_t_rd, g_dn_t_er, g_dn_t_wr, g_dn_t_bad;
+static uint32_t g_dn_n_rd, g_dn_n_er, g_dn_n_wr, g_dn_n_bad;
+static uint32_t g_dn_n_ops;
+
+static void dn_timing_account(uint32_t *t_ms, uint32_t *n, uint64_t t0)
+{
+	*t_ms += (uint32_t)(get_time_ms() - t0);
+	(*n)++;
+	if (++g_dn_n_ops >= DN_TIMING_WINDOW) {
+		bprintf("[NAND] Denali timing: rd %u/%u ms, erase %u/%u ms, wr %u/%u ms, bad %u/%u ms\n",
+			g_dn_t_rd, g_dn_n_rd, g_dn_t_er, g_dn_n_er,
+			g_dn_t_wr, g_dn_n_wr, g_dn_t_bad, g_dn_n_bad);
+		g_dn_t_rd = 0U;
+		g_dn_t_er = 0U;
+		g_dn_t_wr = 0U;
+		g_dn_t_bad = 0U;
+		g_dn_n_rd = 0U;
+		g_dn_n_er = 0U;
+		g_dn_n_wr = 0U;
+		g_dn_n_bad = 0U;
+		g_dn_n_ops = 0U;
+	}
+}
+
+static uint32_t dn_reg_r(uint32_t off)
+{
+	return mmio_r32(DN_REG_BASE + off);
+}
+
+static void dn_reg_w(uint32_t off, uint32_t val)
+{
+	mmio_w32(DN_REG_BASE + off, val);
+}
+
+static uint32_t dn_host_r(uint32_t addr)
+{
+	if (g_dn_indexed) {
+		mmio_w32(DN_HOST_BASE + 0x00U, addr);
+		return mmio_r32(DN_HOST_BASE + 0x10U);
+	}
+	return mmio_r32(DN_HOST_BASE + addr);
+}
+
+static void dn_host_w(uint32_t addr, uint32_t val)
+{
+	if (g_dn_indexed) {
+		mmio_w32(DN_HOST_BASE + 0x00U, addr);
+		mmio_w32(DN_HOST_BASE + 0x10U, val);
+	} else {
+		mmio_w32(DN_HOST_BASE + addr, val);
+	}
+}
+
+static void dn_clear_irq(void)
+{
+	dn_reg_w(DN_REG_INTR_STATUS(0U), 0xffffffffU);
+}
+
+static uint32_t dn_wait_irq_lim(uint32_t mask, uint32_t max_iter)
+{
+	uint32_t i, st;
+
+	for (i = 0; i < max_iter; i++) {
+		st = dn_reg_r(DN_REG_INTR_STATUS(0U));
+		if (st & mask)
+			return st;
+		if ((i & 0x3fU) == 0x3fU)
+			udelay(1);
+	}
+	return 0;
+}
+
+static uint32_t dn_wait_irq(uint32_t mask)
+{
+	return dn_wait_irq_lim(mask, 2000000U);
+}
+
+static void dn_select(void)
+{
+	if (g_dn_selected)
+		return;
+	dn_reg_w(DN_REG_PAGES_PER_BLOCK, DN_PAGES_PER_BLK);
+	dn_reg_w(DN_REG_DEVICE_WIDTH, 0U);
+	dn_reg_w(DN_REG_DEVICE_MAIN_SIZE, DN_PAGE_SIZE);
+	dn_reg_w(DN_REG_DEVICE_SPARE_SIZE, DN_OOB_SIZE);
+	dn_reg_w(DN_REG_TWO_ROW_ADDR_CYCLES, 0U);	/* 3 row address cycles */
+	dn_reg_w(DN_REG_ECC_CORRECTION, (1U << 16) | 4U);	/* erase thr=1, 4-bit */
+	dn_reg_w(DN_REG_CFG_DATA_BLOCK, DN_ECC_STEP_SIZE);
+	dn_reg_w(DN_REG_CFG_LAST_DATA_BLOCK, DN_ECC_STEP_SIZE);
+	dn_reg_w(DN_REG_CFG_NUM_DATA_BLOCKS, DN_ECC_STEPS);
+	g_dn_selected = 1U;
+}
+
+static void dn_set_ecc(uint32_t on)
+{
+	uint8_t v = on ? 1U : 0U;
+
+	if (g_dn_ecc_state != v) {
+		dn_reg_w(DN_REG_ECC_ENABLE, v);
+		g_dn_ecc_state = v;
+	}
+}
+
+static void dn_set_spare(uint32_t on)
+{
+	uint8_t v = on ? 1U : 0U;
+
+	if (g_dn_spare_state != v) {
+		dn_reg_w(DN_REG_TRANSFER_SPARE, v);
+		g_dn_spare_state = v;
+	}
+}
+
+/*
+ * Denali bus timing check.
+ *
+ * The OEM U-Boot that chain-loads BootWeb programs the Denali timing
+ * registers before jumping here, and those values are the ones proven to
+ * work on real SG350H hardware (rev 0x0500, measured):
+ *
+ *   ACC_CLKS=4  RDWR_EN_LO=7  RDWR_EN_HI=3  RE_2_WE=20  RE_2_RE=20
+ *   WE_2_RE=50  ADDR_2_DATA=40  CS_SETUP=6
+ *
+ * Tightening them to the TC58BVG1S3HTA00 datasheet minimum assuming the
+ * 100 MHz nand_xclk fixed-clock (ACC=4 LO=2 HI=1 RE_2_WE=3 RE_2_RE=6
+ * WE_2_RE=6 ADDR_2_DATA=7 CS=0) made READ ID succeed but the first page
+ * read stall the controller, so the real clk_x is evidently faster than
+ * the DTS value or the ZX IP needs extra margin.  Do not derive timing
+ * from the datasheet here.
+ *
+ * Policy: only report the live registers.  If the controller was reset
+ * and every field reads back 0 (never programmed), restore the known-good
+ * OEM values above.  Non-timing bits of shared registers are preserved.
+ */
+static void dn_timing_init(void)
+{
+	uint32_t cur_acc, cur_lo, cur_hi, cur_re2we, cur_re2re, cur_we2re;
+	uint32_t cur_a2d, cur_cs, v;
+
+	cur_we2re = dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE) & DN_WE_2_RE_MASK;
+	cur_a2d = dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA) & DN_ADDR_2_DATA_MASK;
+	cur_re2we = dn_reg_r(DN_REG_RE_2_WE) & DN_RE_2_WE_MASK;
+	cur_acc = dn_reg_r(DN_REG_ACC_CLKS) & DN_ACC_CLKS_MASK;
+	cur_lo = dn_reg_r(DN_REG_RDWR_EN_LO_CNT) & DN_RDWR_EN_LO_MASK;
+	cur_hi = dn_reg_r(DN_REG_RDWR_EN_HI_CNT) & DN_RDWR_EN_HI_MASK;
+	cur_cs = dn_reg_r(DN_REG_CS_SETUP_CNT) & DN_CS_SETUP_MASK;
+	cur_re2re = dn_reg_r(DN_REG_RE_2_RE) & DN_RE_2_RE_MASK;
+
+	bprintf("[NAND] Denali timing: acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
+		cur_acc, cur_lo, cur_hi, cur_re2we, cur_re2re, cur_we2re,
+		cur_a2d, cur_cs);
+
+	if (cur_acc != 0U && cur_lo != 0U && cur_hi != 0U &&
+	    cur_re2we != 0U && cur_re2re != 0U && cur_we2re != 0U &&
+	    cur_a2d != 0U)
+		return;		/* OEM timing present, keep it */
+
+	bprintf("[NAND] Denali timing: registers unprogrammed, restoring OEM values\n");
+
+	v = dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE);
+	v = (v & ~DN_WE_2_RE_MASK) | 50U;
+	dn_reg_w(DN_REG_TWHR2_AND_WE_2_RE, v);
+
+	v = dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA);
+	v = (v & ~DN_ADDR_2_DATA_MASK) | 40U;
+	dn_reg_w(DN_REG_TCWAW_AND_ADDR_2_DATA, v);
+
+	v = dn_reg_r(DN_REG_RE_2_WE);
+	v = (v & ~DN_RE_2_WE_MASK) | 20U;
+	dn_reg_w(DN_REG_RE_2_WE, v);
+
+	v = dn_reg_r(DN_REG_ACC_CLKS);
+	v = (v & ~DN_ACC_CLKS_MASK) | 4U;
+	dn_reg_w(DN_REG_ACC_CLKS, v);
+
+	v = dn_reg_r(DN_REG_RDWR_EN_LO_CNT);
+	v = (v & ~DN_RDWR_EN_LO_MASK) | 7U;
+	dn_reg_w(DN_REG_RDWR_EN_LO_CNT, v);
+
+	v = dn_reg_r(DN_REG_RDWR_EN_HI_CNT);
+	v = (v & ~DN_RDWR_EN_HI_MASK) | 3U;
+	dn_reg_w(DN_REG_RDWR_EN_HI_CNT, v);
+
+	v = dn_reg_r(DN_REG_CS_SETUP_CNT);
+	v = (v & ~DN_CS_SETUP_MASK) | 6U;
+	dn_reg_w(DN_REG_CS_SETUP_CNT, v);
+
+	v = dn_reg_r(DN_REG_RE_2_RE);
+	v = (v & ~DN_RE_2_RE_MASK) | 20U;
+	dn_reg_w(DN_REG_RE_2_RE, v);
+
+	bprintf("[NAND] Denali timing restored: acc=%u lo=%u hi=%u re2we=%u re2re=%u we2re=%u addr2data=%u cs=%u\n",
+		dn_reg_r(DN_REG_ACC_CLKS) & DN_ACC_CLKS_MASK,
+		dn_reg_r(DN_REG_RDWR_EN_LO_CNT) & DN_RDWR_EN_LO_MASK,
+		dn_reg_r(DN_REG_RDWR_EN_HI_CNT) & DN_RDWR_EN_HI_MASK,
+		dn_reg_r(DN_REG_RE_2_WE) & DN_RE_2_WE_MASK,
+		dn_reg_r(DN_REG_RE_2_RE) & DN_RE_2_RE_MASK,
+		dn_reg_r(DN_REG_TWHR2_AND_WE_2_RE) & DN_WE_2_RE_MASK,
+		dn_reg_r(DN_REG_TCWAW_AND_ADDR_2_DATA) & DN_ADDR_2_DATA_MASK,
+		dn_reg_r(DN_REG_CS_SETUP_CNT) & DN_CS_SETUP_MASK);
+}
+
+static void dn_cmd(uint8_t cmd)
+{
+	dn_host_w(DN_MAP11_CMD, cmd);
+}
+
+static void dn_addr(const uint8_t *a, uint32_t n)
+{
+	uint32_t i;
+
+	for (i = 0; i < n; i++)
+		dn_host_w(DN_MAP11_ADDR, a[i]);
+}
+
+static void dn_page_addr(uint32_t col, uint32_t page_idx)
+{
+	uint8_t a[5];
+
+	a[0] = (uint8_t)(col & 0xffU);
+	a[1] = (uint8_t)((col >> 8) & 0xffU);
+	a[2] = (uint8_t)(page_idx & 0xffU);
+	a[3] = (uint8_t)((page_idx >> 8) & 0xffU);
+	a[4] = (uint8_t)((page_idx >> 16) & 0xffU);
+	dn_addr(a, 5U);
+}
+
+int nand_init(uint8_t id_out[4])
+{
+	uint32_t features, rev, i;
+
+	features = dn_reg_r(DN_REG_FEATURES);
+	rev = dn_reg_r(DN_REG_REVISION);
+	rev = ((rev & 0xffU) << 8) | ((rev >> 8) & 0xffU);
+
+	g_dn_nbanks = (uint8_t)(1U << (features & 0x3U));
+	if (rev < 0x0501U)
+		g_dn_nbanks <<= 1;
+	if (g_dn_nbanks == 0U)
+		g_dn_nbanks = 1U;
+	g_dn_indexed = (features & (1U << 11)) ? 1U : 0U;
+
+	g_dn_selected = 0U;
+	g_dn_ecc_state = 0xffU;
+	g_dn_spare_state = 0xffU;
+
+	dn_reg_w(DN_REG_SPARE_AREA_SKIP, 2U);
+	dn_set_spare(0U);
+	dn_reg_w(DN_REG_RB_PIN_ENABLED, (1U << g_dn_nbanks) - 1U);
+	dn_reg_w(DN_REG_CHIP_EN_DONT_CARE, 1U);
+	dn_set_ecc(1U);
+	dn_reg_w(DN_REG_SPARE_AREA_MARKER, 0xffffU);
+	dn_reg_w(DN_REG_WRITE_PROTECT, 1U);
+	dn_clear_irq();
+	for (i = 0; i < g_dn_nbanks; i++)
+		dn_reg_w(DN_REG_INTR_EN(i), 0U);
+	dn_reg_w(DN_REG_GLOBAL_INT_EN, 0U);
+
+	if (dn_reg_r(DN_REG_DEVICES_CONNECTED) == 0U)
+		dn_reg_w(DN_REG_DEVICES_CONNECTED, 1U);
+
+	dn_select();
+	dn_timing_init();
+
+	bw_memset(id_out, 0, 4U);
+	dn_clear_irq();
+	dn_cmd(0x90U);
+	dn_host_w(DN_MAP11_ADDR, 0x00U);
+	for (i = 0; i < 4U; i++)
+		id_out[i] = (uint8_t)dn_host_r(DN_MAP11_DATA);
+
+	bprintf("[NAND] Denali parallel NAND: ID=%02x %02x %02x %02x rev=0x%04x feat=0x%08x banks=%u %s\n",
+		id_out[0], id_out[1], id_out[2], id_out[3],
+		(unsigned)rev, (unsigned)features, (unsigned)g_dn_nbanks,
+		g_dn_indexed ? "indexed" : "direct");
+
+	if (id_out[0] == 0xffU && id_out[1] == 0xffU) {
+		bprintf("[NAND] Denali: READ ID failed, NAND not usable\n");
+		g_dn_ready = 0U;
+		return -1;
+	}
+	g_dn_ready = 1U;
+
+	/* Read-only boot self-test: one page read of the boot block (safe, never
+	 * written) so the serial log immediately shows the per-page cost. */
+	{
+		static uint8_t tpg[NAND_PAGE_SIZE];
+		uint64_t t0 = get_time_ms();
+		int rc = nand_read_page(0U, 0U, tpg);
+
+		bprintf("[NAND] Denali selftest: read blk0 pg0 rc=%d in %u ms\n",
+			rc, (unsigned)(get_time_ms() - t0));
+		g_dn_t_rd = 0U;
+		g_dn_t_er = 0U;
+		g_dn_t_wr = 0U;
+		g_dn_t_bad = 0U;
+		g_dn_n_rd = 0U;
+		g_dn_n_er = 0U;
+		g_dn_n_wr = 0U;
+		g_dn_n_bad = 0U;
+		g_dn_n_ops = 0U;
+	}
+	return 0;
+}
+
+static int dn_block_is_bad(uint32_t block)
+{
+	uint8_t bbm = 0xffU;
+	uint32_t page_idx, st;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS)
+		return 1;
+	page_idx = block * DN_PAGES_PER_BLK;
+
+	dn_select();
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
+	dn_clear_irq();
+	dn_cmd(0x00U);
+	dn_page_addr(DN_PAGE_SIZE, page_idx);
+	dn_cmd(0x30U);
+	st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_INT_ACT))
+		return 1;
+	bbm = (uint8_t)dn_host_r(DN_MAP11_DATA);
+	return bbm != 0xffU;
+}
+
+int nand_block_is_bad(uint32_t block)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_block_is_bad(block);
+
+	dn_timing_account(&g_dn_t_bad, &g_dn_n_bad, t0);
+	return rc;
+}
+
+static int dn_read_page(uint32_t block, uint32_t page, uint8_t *buf)
+{
+	uint32_t page_idx, st, i, w, addr;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS || page >= DN_PAGES_PER_BLK)
+		return -1;
+	page_idx = block * DN_PAGES_PER_BLK + page;
+
+	dn_select();
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
+	dn_clear_irq();
+
+	dn_cmd(0x00U);
+	dn_page_addr(0U, page_idx);
+	dn_cmd(0x30U);
+	st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_INT_ACT)) {
+		bprintf("[NAND] Denali read timeout blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+
+	dn_clear_irq();
+	addr = DN_MAP01 | page_idx;
+	for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+		w = dn_host_r(addr);
+		bw_memcpy(buf + i * 4U, &w, 4U);
+	}
+	st = dn_wait_irq(DN_INTR_PAGE_XFER_INC | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_PAGE_XFER_INC)) {
+		bprintf("[NAND] Denali PIO read timeout blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+	if (st & DN_INTR_ERASED_PAGE) {
+		bw_memset(buf, 0xff, DN_PAGE_SIZE);
+		return 0;
+	}
+	if (st & DN_INTR_ECC_UNCOR) {
+		/* OEM Linux-written pages (jffs2 / plugin data in wlan..phoneapp1)
+		 * do not verify with the U-Boot ECC layout (U-Boot-written env and
+		 * kernel1 pages do).  Fall back to a raw (ECC-disabled) reread of
+		 * the main area so backups and scans still see the payload instead
+		 * of 0xff. */
+		dn_set_ecc(0U);
+		dn_set_spare(0U);
+		dn_clear_irq();
+		dn_cmd(0x00U);
+		dn_page_addr(0U, page_idx);
+		dn_cmd(0x30U);
+		st = dn_wait_irq(DN_INTR_INT_ACT | DN_INTR_TIME_OUT);
+		if (!(st & DN_INTR_INT_ACT))
+			return -1;
+		dn_clear_irq();
+		addr = DN_MAP01 | page_idx;
+		for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+			w = dn_host_r(addr);
+			bw_memcpy(buf + i * 4U, &w, 4U);
+		}
+		st = dn_wait_irq(DN_INTR_PAGE_XFER_INC | DN_INTR_TIME_OUT);
+		if (!(st & DN_INTR_PAGE_XFER_INC))
+			return -1;
+		if (st & DN_INTR_ERASED_PAGE)
+			bw_memset(buf, 0xff, DN_PAGE_SIZE);
+		return 0;
+	}
+	return 0;
+}
+
+int nand_read_page(uint32_t block, uint32_t page, uint8_t *buf)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_read_page(block, page, buf);
+
+	dn_timing_account(&g_dn_t_rd, &g_dn_n_rd, t0);
+	return rc;
+}
+
+static int dn_erase_block(uint32_t block)
+{
+	uint32_t st, page_idx;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS)
+		return -1;
+	if (!is_writable_block(block)) {
+		bprintf("[NAND] REFUSE erase on protected blk=%u!\n", block);
+		return -1;
+	}
+
+	dn_select();
+	dn_set_ecc(1U);
+	dn_clear_irq();
+	page_idx = block * DN_PAGES_PER_BLK;
+	dn_host_w(DN_MAP10 | page_idx, DN_ERASE_CMD);
+	st = dn_wait_irq(DN_INTR_ERASE_COMP | DN_INTR_ERASE_FAIL |
+			 DN_INTR_LOCKED_BLK | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_ERASE_COMP) ||
+	    (st & (DN_INTR_ERASE_FAIL | DN_INTR_LOCKED_BLK | DN_INTR_TIME_OUT))) {
+		bprintf("[NAND] Denali erase failed blk=%u st=0x%08x\n",
+			block, (unsigned)st);
+		return -1;
+	}
+	return 0;
+}
+
+int nand_erase_block(uint32_t block)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_erase_block(block);
+
+	dn_timing_account(&g_dn_t_er, &g_dn_n_er, t0);
+	return rc;
+}
+
+static int dn_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
+{
+	uint32_t page_idx, st, i, w, addr;
+
+	if (!g_dn_ready || block >= NAND_TOTAL_BLOCKS || page >= DN_PAGES_PER_BLK)
+		return -1;
+	if (!is_writable_block(block)) {
+		bprintf("[NAND] REFUSE write on protected blk=%u pg=%u!\n", block, page);
+		return -1;
+	}
+	page_idx = block * DN_PAGES_PER_BLK + page;
+
+	dn_select();
+	dn_set_ecc(1U);
+	dn_set_spare(0U);
+	dn_clear_irq();
+
+	dn_cmd(0x80U);
+	dn_page_addr(0U, page_idx);
+
+	dn_clear_irq();
+	addr = DN_MAP01 | page_idx;
+	for (i = 0; i < DN_PAGE_SIZE / 4U; i++) {
+		bw_memcpy(&w, buf + i * 4U, 4U);
+		dn_host_w(addr, w);
+	}
+	st = dn_wait_irq(DN_INTR_PROGRAM_COMP | DN_INTR_PROGRAM_FAIL | DN_INTR_TIME_OUT);
+	if (!(st & DN_INTR_PROGRAM_COMP) ||
+	    (st & (DN_INTR_PROGRAM_FAIL | DN_INTR_TIME_OUT))) {
+		bprintf("[NAND] Denali program failed blk=%u pg=%u st=0x%08x\n",
+			block, page, (unsigned)st);
+		return -1;
+	}
+
+	dn_clear_irq();
+	dn_cmd(0x10U);
+	/*
+	 * Program-confirm wait.  The array program was already acknowledged by
+	 * PROGRAM_COMP above, so INT_ACT should follow within tPROG (<1 ms).
+	 * If this IP never raises INT_ACT for the 0x10 command, the old
+	 * unbounded 2M-iteration wait cost hundreds of milliseconds per page
+	 * write (and per block during a UBI rebuild).  Probe once with a short
+	 * bound, report it, and afterwards just sample the status.
+	 */
+	{
+		static uint8_t no_int_act;
+		uint32_t cst;
+
+		if (no_int_act) {
+			cst = dn_wait_irq_lim(DN_INTR_INT_ACT | DN_INTR_TIME_OUT, 256U);
+		} else {
+			uint64_t w0 = get_time_ms();
+
+			cst = dn_wait_irq_lim(DN_INTR_INT_ACT | DN_INTR_TIME_OUT, 100000U);
+			if (!(cst & DN_INTR_INT_ACT)) {
+				no_int_act = 1U;
+				bprintf("[NAND] Denali program-confirm: no INT_ACT after %u ms (st=0x%08x), not waiting for it again\n",
+					(unsigned)(get_time_ms() - w0), (unsigned)cst);
+			}
+		}
+	}
+	return 0;
+}
+
+int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
+{
+	uint64_t t0 = get_time_ms();
+	int rc = dn_write_page(block, page, buf);
+
+	dn_timing_account(&g_dn_t_wr, &g_dn_n_wr, t0);
+	return rc;
+}
+#else
 static uint8_t g_nand_mfr;
 static uint8_t g_nand_2plane;
 
@@ -935,6 +1645,7 @@ int nand_write_page(uint32_t block, uint32_t page, const uint8_t *buf)
 	}
 	return 0;
 }
+#endif
 
 #if defined(SOC_ZX279133) || defined(SOC_ZX279132)
 static int buf_contains_str(const void *hay, size_t hay_len, const char *needle)
@@ -968,6 +1679,72 @@ static const struct mtd_info_entry g_mtd_table_g7615av5[11] = {
 	{ "plugin_data",    0xcf00000U, 0x3100000U },
 };
 
+/* SG350H (ZX279133 Star) mtd table — order follows U-Boot mtdparts, which is
+ * NOT physical address order. Indices 7..12 (mtd8..mtd13) are inside the UBI
+ * rebuild range; mtd14 GN25L95_datas is deliberately kept outside UBI. */
+static const struct mtd_info_entry g_mtd_table_sg350h[14] = {
+	{ "boot",           0x0000000U, 0x0200000U }, /* mtd1 */
+	{ "parameter_tags", 0x04800000U, 0x0400000U }, /* mtd2 */
+	{ "kernel0",        0x0200000U, 0x2000000U }, /* mtd3 */
+	{ "middleware",     0x05400000U, 0x0400000U }, /* mtd4 */
+	{ "usercfg",        0x04c00000U, 0x0800000U }, /* mtd5 */
+	{ "kernel1",        0x02200000U, 0x2000000U }, /* mtd6 */
+	{ "others",         0x04200000U, 0x0600000U }, /* mtd7 — OEM tag @+0 kept; BootWeb image @+0x100000; state @ tail */
+	{ "wlan",           0x05800000U, 0x0400000U }, /* mtd8 — UBI start */
+	{ "phoneapp0",      0x05c00000U, 0x0200000U }, /* mtd9 */
+	{ "osgi0",          0x06000000U, 0x1e00000U }, /* mtd10 */
+	{ "plugin_data",    0x09c00000U, 0x6300000U }, /* mtd11 */
+	{ "osgi1",          0x07e00000U, 0x1e00000U }, /* mtd12 */
+	{ "phoneapp1",      0x05e00000U, 0x0200000U }, /* mtd13 */
+	{ "GN25L95_datas",  0x0ff00000U, 0x0100000U }, /* mtd14 — kept (PON phy data) */
+};
+
+int hw_is_sg350h(void)
+{
+	static int s_is_sg350h = -1;
+	static uint8_t pg[NAND_PAGE_SIZE];
+	struct zxbw_state st;
+	uint32_t blk;
+
+	if (s_is_sg350h >= 0)
+		return s_is_sg350h;
+
+	/* 1. Persisted board flag (set by installer) */
+	if (zxbw_load_state(&st) == 0) {
+		uint8_t bf = st.reserved0 & ZXBW_BOARD_MASK;
+		if (bf == ZXBW_BOARD_SG350H) {
+			s_is_sg350h = 1;
+			return 1;
+		}
+		if (bf == ZXBW_BOARD_G7615AV5 || bf == ZXBW_BOARD_G7611V2) {
+			s_is_sg350h = 0;
+			return 0;
+		}
+	}
+
+	/* 2. Detect OEM kernel1 header "ZXIC 133G_STAR" @ blk272+0x90 */
+	for (blk = KERNEL1_START_BLK; blk < KERNEL1_START_BLK + 8U; blk++) {
+		if (nand_block_is_bad(blk))
+			continue;
+		if (nand_read_page(blk, 0, pg) == 0 &&
+		    le32_r(pg + 0) == 0x99999999U &&
+		    le32_r(pg + 4) == 0x44444444U &&
+		    le32_r(pg + 8) == 0x55555555U &&
+		    le32_r(pg + 12) == 0xaaaaaaaaU) {
+			if (buf_contains_str(pg + 0x90U, 0x40U, "133G_STAR")) {
+				s_is_sg350h = 1;
+				return 1;
+			}
+			s_is_sg350h = 0;
+			return 0;
+		}
+		break;
+	}
+
+	s_is_sg350h = 0;
+	return 0;
+}
+
 int hw_is_f7610m0(void)
 {
 	return 0;
@@ -992,6 +1769,12 @@ int hw_is_g7611v2(void)
 
 	if (s_is_g7611v2 >= 0)
 		return s_is_g7611v2;
+
+	/* SG350H shares the ZX279133 SoC but is not a G7611V2 — never mis-detect */
+	if (hw_is_sg350h()) {
+		s_is_g7611v2 = 0;
+		return 0;
+	}
 
 	/* 1. Persisted board flag in zxbw_state */
 	if (zxbw_load_state(&st) == 0) {
@@ -1097,6 +1880,8 @@ int hw_is_g7715v5(void)
 
 const char *hw_get_model_name(void)
 {
+	if (hw_is_sg350h())
+		return "Star SG350H (256MB)";
 	if (hw_is_g7715v5())
 		return "ZXHN G7715V5 (256MB)";
 	return hw_is_g7611v2() ? "ZXHN G7611V2 (256MB)" : "ZXHN G7615AV5 (256MB)";
@@ -1104,6 +1889,11 @@ const char *hw_get_model_name(void)
 
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
+	if (hw_is_sg350h()) {
+		if (count)
+			*count = 14U;
+		return g_mtd_table_sg350h;
+	}
 	if (count)
 		*count = 11U;
 	return g_mtd_table_g7615av5;
@@ -1148,6 +1938,11 @@ int hw_is_g7611v2(void)
 }
 
 int hw_is_g7715v5(void)
+{
+	return 0;
+}
+
+int hw_is_sg350h(void)
 {
 	return 0;
 }
@@ -1394,6 +2189,11 @@ int hw_is_g7611v2(void)
 }
 
 int hw_is_g7715v5(void)
+{
+	return 0;
+}
+
+int hw_is_sg350h(void)
 {
 	return 0;
 }
