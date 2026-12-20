@@ -20,6 +20,7 @@ struct flasher_config {
 	int port;
 	char user[64];
 	char pass[64];
+	char su_pass[64];	/* optional second-stage `su` password (SG350H) */
 	int verify_only;
 };
 

@@ -266,6 +266,19 @@ static int tn_read_until(struct telnet_conn *tn, const char *pat, int timeout_ms
 	return -1;
 }
 
+/* Drain whatever the peer sends for up to `ms` milliseconds. */
+static void tn_drain(struct telnet_conn *tn, int ms)
+{
+	int waited = 0;
+
+	while (waited < ms) {
+		int rc = tn_recv_step(tn, 200);
+		if (rc < 0)
+			break;
+		waited += 200;
+	}
+}
+
 static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config *cfg,
 			    const struct flasher_callbacks *cb)
 {
@@ -300,8 +313,29 @@ static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config 
 	snprintf(tmp, sizeof(tmp), "%s\n", cfg->pass);
 	send_all(tn->s, (const uint8_t *)tmp, strlen(tmp));
 
-	if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
-		emit_log(cb, "Telnet 登录失败，请核对用户名密码（默认 root / Zte521）");
+	if (cfg->su_pass[0]) {
+		/* SG350H and similar: the login password lands in a restricted
+		 * shell; `su` plus a second password is required for root. */
+		tn_drain(tn, 600);
+		if (!tn->buf || !strstr(tn->buf, "# ")) {
+			send_all(tn->s, (const uint8_t *)"su\n", 3);
+			if (tn_read_until(tn, "assword:", 6000, tmp, sizeof(tmp)) == 0) {
+				snprintf(tmp, sizeof(tmp), "%s\n", cfg->su_pass);
+				send_all(tn->s, (const uint8_t *)tmp, strlen(tmp));
+			} else {
+				/* `su` asked for no password - nudge the prompt. */
+				send_all(tn->s, (const uint8_t *)"\n", 1);
+			}
+		}
+		if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
+			emit_log(cb, "Telnet 登录失败（su 提权失败，请核对登录密码与 su 密码）");
+			sock_close(tn->s);
+			free(tn->buf);
+			memset(tn, 0, sizeof(*tn));
+			return -1;
+		}
+	} else if (tn_read_until(tn, "# ", 8000, tmp, sizeof(tmp)) != 0) {
+		emit_log(cb, "Telnet 登录失败，请核对用户名密码（默认 root / Zte521；SG350H 需填写 su 密码）");
 		sock_close(tn->s);
 		free(tn->buf);
 		memset(tn, 0, sizeof(*tn));
@@ -652,7 +686,17 @@ static int check_oem_mtd_table(const char *out, const char **detected_model,
 		       strstr(out, "mtd6: 00600000") != NULL && strstr(out, "\"middle\"") != NULL &&
 		       strstr(out, "mtd7: 02800000") != NULL && strstr(out, "\"kernel1\"") != NULL &&
 		       strstr(out, "mtd8: 02800000") != NULL && strstr(out, "\"kernel2\"") != NULL;
+	int is_sg350h = strstr(out, "\"kernel0\"") != NULL &&
+			strstr(out, "\"GN25L95_datas\"") != NULL &&
+			strstr(out, "mtd7: 00600000") != NULL && strstr(out, "\"others\"") != NULL;
 
+	if (is_sg350h) {
+		if (detected_model)
+			*detected_model = "SG350H";
+		if (bw_asset)
+			*bw_asset = "bootweb-sg350h.uImage";
+		return 0;
+	}
 	if (is_g7615_ct) {
 		if (detected_model)
 			*detected_model = "G7615 CT";
@@ -805,8 +849,10 @@ static int poll_bootweb_ready(const char *host, const struct flasher_callbacks *
 		}
 		sleep_ms(1200);
 	}
-	emit_log(cb, "等待 BootWeb 上线超时，请检查浏览器访问 http://%s/", host);
-	return -1;
+	emit_log(cb, "自动探测超时，但 BootWeb 引导已写入并通过校验，无需重新刷入。");
+	emit_log(cb, "提示：BootWeb 不提供 DHCP 服务。若电脑网口显示“未识别的网络”，请将网卡 IPv4 设为固定 IP 192.168.1.100、子网掩码 255.255.255.0、网关 192.168.1.1，再用浏览器打开 http://%s/ 。", host);
+	emit_prog(cb, 100, "BootWeb 已安装，请设置固定 IP 后访问网页台");
+	return 0;
 }
 
 int flasher_install_bootweb(const struct flasher_config *cfg,
@@ -861,7 +907,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 
 	if (cfg->verify_only) {
 		emit_log(cb, "[干跑模式] 所有文件传输与 CRC32 校验 100%% 通过，正在清理临时文件...");
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			8000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		emit_prog(cb, 100, "协议传输与 CRC32 校验测试通过");
@@ -875,7 +921,7 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 		 bw_name);
 	if (tn_exec(&tn, cmd, 30000, out, sizeof(out), &rc, NULL, NULL) != 0 || rc != 0) {
 		emit_log(cb, "安装失败 (rc=%d):\n%s", rc, out);
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		return -1;
@@ -885,13 +931,13 @@ int flasher_install_bootweb(const struct flasher_config *cfg,
 	if (tn_exec(&tn, "/tmp/zx_bootweb_ctl status", 8000, out, sizeof(out), &rc, NULL, NULL) != 0 ||
 	    !strstr(out, "boot_mode: bootweb") || !strstr(out, "bootweb: installed")) {
 		emit_log(cb, "安装后状态校验异常:\n%s", out);
-		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+		tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 			5000, out, sizeof(out), &rc, NULL, NULL);
 		tn_close(&tn);
 		return -1;
 	}
 	emit_log(cb, "BootWeb 安装校验通过:\n%s", out);
-	tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
+	tn_exec(&tn, "rm -f /tmp/zx_recv /tmp/bootweb.uImage /tmp/bootweb-g7615.uImage /tmp/bootweb-133.uImage /tmp/bootweb-sg350h.uImage /tmp/zx_bootweb_ctl /upgtempfile/zx_recv",
 		5000, out, sizeof(out), &rc, NULL, NULL);
 
 	emit_prog(cb, 75, "正在重启设备进入 BootWeb 网页恢复控制台...");

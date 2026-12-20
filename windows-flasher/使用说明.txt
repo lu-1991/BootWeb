@@ -10,7 +10,7 @@
 - 采用“电脑主动向设备出站直推”传输机制，不会被 Windows 防火墙拦截。
 
 二、第一步：免拆刷入 BootWeb 引导（约 20~25 秒）
-1. 用网线将电脑连接到设备 LAN 口（电脑网口自动获取 IP 或手动设 192.168.1.100/24）。
+1. 用网线将电脑连接到设备 LAN 口。刷入 BootWeb 后它不提供 DHCP，建议把电脑网卡 IPv4 设为固定 IP 192.168.1.100、子网掩码 255.255.255.0、网关 192.168.1.1（若电脑显示“未识别的网络”，按此设置即可）。
 2. 开启设备原厂 Telnet（默认 192.168.1.1:23，root / Zte521）。
 3. 任选以下一种方式运行（无需放入大固件）：
    【方式 A：图形界面软件（推荐）】
@@ -24,7 +24,7 @@
 2. 【首次刷机必做】在「刷入 OpenWrt」区域点击「重建 UBI」按钮并确认（约 5~10 秒完成；后续升级固件无需重复重建）。
 3. 选择 OpenWrt 固件文件（支持 *-squashfs-factory-ubi.bin 或 *-squashfs-sysupgrade.bin），点击「上传并刷入固件」。
 4. 等待进度条写完（约 15~30 秒），点击「立即重启设备」，等待约 55~65 秒即可进入 OpenWrt 系统（http://192.168.1.1/）。
-5. 【升级 BootWeb 恢复台】日后如有新版 bootweb.uImage（G7615 移动版 / 电信版 / HX5-FM1Pro 机型为 bootweb-g7615.uImage，G7615AV5 / G7611V2 / G7715V5 机型为 bootweb-133.uImage）发布，可直接在 BootWeb 网页「更新 BootWeb」区域上传并更新，重启即可生效。
+5. 【升级 BootWeb 恢复台】日后如有新版 bootweb.uImage（G7615 移动版 / 电信版 / HX5-FM1Pro 机型为 bootweb-g7615.uImage，G7615AV5 / G7611V2 / G7715V5 机型为 bootweb-133.uImage，SG350H 机型为 bootweb-sg350h.uImage）发布，可直接在 BootWeb 网页「更新 BootWeb」区域上传并更新，重启即可生效。
 
 四、日常进入 BootWeb 恢复台（物理按键与命令）
 - 随时再次进入 BootWeb 恢复台（http://192.168.1.1/，约 20~25 秒就绪）：
