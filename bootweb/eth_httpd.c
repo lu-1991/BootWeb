@@ -924,8 +924,8 @@ static uint32_t g_iss_seed = 0x13572468U;
 static volatile int g_reboot_requested;
 static uint64_t g_reboot_at_ms;
 
-/* 128 KiB cache for streaming MTD backups (supports all mtd0..mtd12) */
-#define MAX_MTD_PARTS		13U
+/* 128 KiB cache for streaming MTD backups (supports all mtd0..mtd13) */
+#define MAX_MTD_PARTS		14U
 static uint8_t g_bkp_blk_buf[NAND_BLOCK_SIZE];
 static int g_bkp_cached_mtd = -1;
 static uint32_t g_bkp_cached_lidx = 0xffffffffU;
@@ -1200,13 +1200,16 @@ static void dispatch_http_request(struct tcp_conn *c)
 				"\"kernel_bytes\":%u,"
 				"\"bad_blocks\":%u,"
 				"\"avg_ec\":%u,"
+				"\"first_restorable\":%u,"
+				"\"last_restorable\":%u,"
 				"\"parts\":[",
 				hw_get_model_name(),
 				BOOTWEB_VERSION,
 				ubi_ready ? "true" : "false",
 				fw_ok ? "true" : "false",
 				oem_k1_is_valid() ? "true" : "false",
-				kbytes, bad, avg_ec);
+				kbytes, bad, avg_ec,
+				(unsigned)FIRST_RESTORABLE_MTD_IDX, (unsigned)LAST_RESTORABLE_MTD_IDX);
 		if (pos < 0 || (size_t)pos >= sizeof(json_buf))
 			pos = (int)sizeof(json_buf) - 1;
 		for (p = 0U; p < cnt && (size_t)pos + 64U < sizeof(json_buf); p++) {
