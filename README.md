@@ -280,4 +280,4 @@ make dist
 | `apps` / `plugin` (`mtd12/mtd13`) | `0x0aa00000..0x0e800000` / `0x0e800000..0x0fe00000` | 62 MiB / 22 MiB | **严格只读**，不纳入 UBI 重建 |
 | `GN25L95_datas` (`mtd14`) | `0x0fe00000 .. 0x10000000` | 2 MiB | **严格保留**，PON 芯片数据 |
 
-原厂 `bootcmd` 为 `zxboot`，通过 `bootcmd_orig` 原样保留；进入恢复台为通电 3 秒内按住 Reset（GPIO0，低有效）。
+原厂 `bootcmd` 为 `zxboot`，通过 `bootcmd_orig` 原样保留；进入恢复台为通电 3 秒内按住 Reset（GPIO0）、WPS（GPIO23）或无线 WLAN（GPIO22）任一键（低有效，按住 ≥50 ms 即可，与 G7615 系列一致）。

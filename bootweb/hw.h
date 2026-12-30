@@ -85,6 +85,8 @@
 /* SG679Z direct GPIOs (from stock_fdt.dtb): restore=0, power=13,
  * wan/net=16, pon=24, los=34, wlan=49, lan0..3=50..53 (active-low). */
 #define GPIO_SG679Z_BTN_RESET	0U
+#define GPIO_SG679Z_BTN_WPS	23U	/* gpio1.7 = WPS key, active-low */
+#define GPIO_SG679Z_BTN_WLAN	22U	/* gpio1.6 = WLAN key, active-low */
 #define GPIO_SG679Z_LED_POWER	13U
 #define GPIO_SG679Z_LED_NET	16U
 #define GPIO_SG679Z_LED_LOS	34U

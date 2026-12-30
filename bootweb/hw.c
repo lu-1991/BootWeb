@@ -359,6 +359,10 @@ void gpio_init(void)
 			(((mmio_r32(PINMUX1_BASE + 0x00U) >> 29) & 3U) == 1U);
 		if (g_sg350h_btn_ok)
 			gpio_set_dir_in(GPIO_SG679Z_BTN_RESET);
+		/* WPS (gpio1.7) / WLAN (gpio1.6) also open the 3 s recovery window;
+		 * keep OEM pinmux, only force input direction. */
+		gpio_set_dir_in(GPIO_SG679Z_BTN_WPS);
+		gpio_set_dir_in(GPIO_SG679Z_BTN_WLAN);
 		gpio_set_output(GPIO_SG679Z_LED_POWER, 0);	/* on */
 		gpio_set_output(GPIO_SG679Z_LED_NET, 1);
 		gpio_set_output(GPIO_SG679Z_LED_LOS, 1);
@@ -481,6 +485,14 @@ int recovery_button_pressed(void)
 	 * input; gpio_init() takes care of both. */
 	if (g_sg350h_btn_ok && gpio_get(GPIO_SG350H_BTN_RESET) == 0)
 		return (int)GPIO_SG350H_BTN_RESET;
+#if defined(SOC_SG679Z)
+	/* SG679Z: WLAN (gpio1.6) and WPS (gpio1.7) are active-low too and
+	 * open the same recovery window as Reset, like the G7615 boards. */
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG679Z_BTN_WLAN) == 0)
+		return (int)GPIO_SG679Z_BTN_WLAN;
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG679Z_BTN_WPS) == 0)
+		return (int)GPIO_SG679Z_BTN_WPS;
+#endif
 	return -1;
 #endif
 #else
