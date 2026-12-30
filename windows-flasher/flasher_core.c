@@ -292,6 +292,13 @@ static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config 
 	}
 
 	if (tn_read_until(tn, "ogin:", 8000, tmp, sizeof(tmp)) != 0) {
+		/* 账号/密码为空的原厂 telnet 可能不提示 Login:，直接落到 root shell；
+		 * 收到 shell 提示符就视为已登录。 */
+		if (strstr(tmp, "# ") || strstr(tmp, "$ ") || strstr(tmp, "/ #")) {
+			emit_log(cb, "设备 Telnet 无需登录（账号/密码为空），已直接进入 shell。");
+			tn->cmd_seq = 1000;
+			return 0;
+		}
 		emit_log(cb, "等待 Login: 提示超时，对端返回: %.120s", tmp);
 		sock_close(tn->s);
 		free(tn->buf);
@@ -303,6 +310,12 @@ static int tn_connect_login(struct telnet_conn *tn, const struct flasher_config 
 	send_all(tn->s, (const uint8_t *)tmp, strlen(tmp));
 
 	if (tn_read_until(tn, "assword:", 8000, tmp, sizeof(tmp)) != 0) {
+		if (strstr(tmp, "# ") || strstr(tmp, "/ #")) {
+			/* 空密码账号：提交用户名后已直接进入 shell */
+			emit_log(cb, "设备 Telnet 无需密码，已直接进入 shell。");
+			tn->cmd_seq = 1000;
+			return 0;
+		}
 		emit_log(cb, "等待 Password: 提示超时");
 		sock_close(tn->s);
 		free(tn->buf);

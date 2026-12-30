@@ -136,9 +136,29 @@ class TelnetClient {
     }
 
     [void] Login([string]$User, [string]$Pass, [string]$SuPass) {
-        $null = $this.ReadUntil("ogin:", 8000)
+        # 账号/密码为空的原厂 telnet 可能不提示 Login:（直接给 shell 提示符），
+        # 或提交空用户名后直接进 shell，这里两种都兼容。
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
+        while ($this.Buf.IndexOf("ogin:") -lt 0 -and $this.Buf -notmatch '(^|[\r\n])[^\r\n]*[#$] ' -and $this.Buf -notmatch "(^|[\r\n])/ #") {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                $tmp = $this.Buf; $this.Buf = ""
+                throw "等待 'ogin:' 超时。已有输出: $tmp"
+            }
+            $this.Pump(250)
+        }
+        if ($this.Buf.IndexOf("ogin:") -lt 0) { return }
+        $this.Buf = $this.Buf.Substring($this.Buf.IndexOf("ogin:") + "ogin:".Length)
         $this.WriteLine($User)
-        $null = $this.ReadUntil("assword:", 8000)
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(8000)
+        while ($this.Buf.IndexOf("assword:") -lt 0 -and $this.Buf -notmatch '(^|[\r\n])[^\r\n]*[#$] ' -and $this.Buf -notmatch "(^|[\r\n])/ #") {
+            if ([DateTime]::UtcNow -ge $deadline) {
+                $tmp = $this.Buf; $this.Buf = ""
+                throw "等待 'assword:' 超时。已有输出: $tmp"
+            }
+            $this.Pump(250)
+        }
+        if ($this.Buf.IndexOf("assword:") -lt 0) { return }
+        $this.Buf = $this.Buf.Substring($this.Buf.IndexOf("assword:") + "assword:".Length)
         $this.WriteLine($Pass)
         if (-not [string]::IsNullOrEmpty($SuPass)) {
             # SG350H 等机型：登录密码后仍是受限 shell，需要 su + 二级密码才能拿到 root
@@ -272,10 +292,12 @@ Write-Host "==============================================================" -For
 
 $HostIp = Read-Host "设备 IP (直接回车默认 192.168.1.1)"
 if ([string]::IsNullOrWhiteSpace($HostIp)) { $HostIp = "192.168.1.1" }
-$User = Read-Host "Telnet 用户名 (直接回车默认 root)"
+$User = Read-Host "Telnet 用户名 (直接回车默认 root；输入 - 表示用户名为空)"
 if ([string]::IsNullOrWhiteSpace($User)) { $User = "root" }
-$Pass = Read-Host "Telnet 密码 (直接回车默认 Zte521)"
+elseif ($User -eq "-") { $User = "" }
+$Pass = Read-Host "Telnet 密码 (直接回车默认 Zte521；输入 - 表示密码为空)"
 if ([string]::IsNullOrWhiteSpace($Pass)) { $Pass = "Zte521" }
+elseif ($Pass -eq "-") { $Pass = "" }
 $SuPass = Read-Host "su 提权密码 (仅 SG350H 等需 su 的机型填写，其他机型直接回车跳过)"
 
 Write-Host "`n请选择操作:"

@@ -186,6 +186,9 @@ class TelnetShell:
         raise TimeoutError(f"Timed out waiting for {patterns!r}; buffer={self.buf[-200:]!r}")
 
     def login(self, user: str, password: str, su_password: str = "") -> None:
+        # OEM telnet with empty account/password may skip the "Login:" prompt
+        # (drops straight to "# ") or accept an empty user and jump to "# "
+        # right away; read_until() already handles both cases.
         matched = self.read_until(["Login:", "login:", "# ", "$ "], timeout=10.0)
         if "ogin:" in matched:
             self.sock.sendall((user + "\n").encode())
@@ -415,10 +418,12 @@ def main() -> int:
     bootweb_g7615_uimage = os.path.join(here, "bootweb-g7615.uImage")
     bootweb_133_uimage = os.path.join(here, "bootweb-133.uImage")
     bootweb_sg350h_uimage = os.path.join(here, "bootweb-sg350h.uImage")
+    bootweb_sg679z_uimage = os.path.join(here, "bootweb-sg679z.uImage")
     ctl_bin = os.path.join(here, "ctl", "zx_bootweb_ctl")
     zx_recv_bin = os.path.join(repo_root, "windows-flasher", "zx_recv")
 
-    for p in (bootweb_uimage, bootweb_g7615_uimage, bootweb_133_uimage, bootweb_sg350h_uimage, ctl_bin, zx_recv_bin):
+    for p in (bootweb_uimage, bootweb_g7615_uimage, bootweb_133_uimage,
+              bootweb_sg350h_uimage, bootweb_sg679z_uimage, ctl_bin, zx_recv_bin):
         if not os.path.isfile(p):
             print(f"ERROR: missing required file: {p}", file=sys.stderr)
             return 1
@@ -428,6 +433,7 @@ def main() -> int:
         "bootweb-g7615.uImage": open(bootweb_g7615_uimage, "rb").read(),
         "bootweb-133.uImage": open(bootweb_133_uimage, "rb").read(),
         "bootweb-sg350h.uImage": open(bootweb_sg350h_uimage, "rb").read(),
+        "bootweb-sg679z.uImage": open(bootweb_sg679z_uimage, "rb").read(),
     }
     ctl_data = open(ctl_bin, "rb").read()
     recv_data = open(zx_recv_bin, "rb").read()
