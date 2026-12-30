@@ -20,8 +20,9 @@ OBJS := start.o $(SRCS_C:.c=.o)
 OBJS_G7615 := start.g7615.o $(SRCS_C:.c=.g7615.o)
 OBJS_133 := start.133.o $(SRCS_C:.c=.133.o)
 OBJS_SG350H := start.sg350h.o $(SRCS_C:.c=.sg350h.o)
+OBJS_SG679Z := start.sg679z.o $(SRCS_C:.c=.sg679z.o)
 
-all: bootweb.uImage bootweb-g7615.uImage bootweb-133.uImage bootweb-sg350h.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+all: bootweb.uImage bootweb-g7615.uImage bootweb-133.uImage bootweb-sg350h.uImage bootweb-sg679z.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
 %.o: %.c hw.h webui.h
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -46,6 +47,13 @@ start.133.o: start.S
 	$(CC) $(CFLAGS) -DSOC_ZX279133 -DSOC_SG350H -c $< -o $@
 
 start.sg350h.o: start.S
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# SG679Z: ZX279133 + Denali NAND (like SG350H), distinct SG679Z mtd/GPIO layout
+%.sg679z.o: %.c hw.h webui.h eth_zx279133_hw.h
+	$(CC) $(CFLAGS) -DSOC_ZX279133 -DSOC_SG350H -DSOC_SG679Z -c $< -o $@
+
+start.sg679z.o: start.S
 	$(CC) $(CFLAGS) -c $< -o $@
 
 bootweb.elf: $(OBJS) bootweb.ld
@@ -84,6 +92,15 @@ bootweb-sg350h.bin: bootweb-sg350h.elf
 bootweb-sg350h.uImage: bootweb-sg350h.bin mkimage_standalone.py
 	python3 mkimage_standalone.py bootweb-sg350h.bin $@ 0x8f000000 "SG350H BootWeb"
 
+bootweb-sg679z.elf: $(OBJS_SG679Z) bootweb.ld
+	$(CC) $(CFLAGS) $(OBJS_SG679Z) $(LDFLAGS) -o $@
+
+bootweb-sg679z.bin: bootweb-sg679z.elf
+	$(OBJCOPY) -O binary $< $@
+
+bootweb-sg679z.uImage: bootweb-sg679z.bin mkimage_standalone.py
+	python3 mkimage_standalone.py bootweb-sg679z.bin $@ 0x8f000000 "SG679Z BootWeb"
+
 ctl/zx_bootweb_ctl: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -Os -s -static -Wall -Wextra -Werror $< -o $@
 
@@ -91,6 +108,6 @@ ctl/zx_bootweb_ctl_ponwrt: ctl/zx_bootweb_ctl.c
 	$(LINUX_CC) -DPONWRT_FIRMWARE -Os -s -static -Wall -Wextra -Werror $< -o $@
 
 clean:
-	rm -f *.o *.elf *.bin bootweb.uImage bootweb-g7615.uImage bootweb-133.uImage bootweb-sg350h.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
+	rm -f *.o *.elf *.bin bootweb.uImage bootweb-g7615.uImage bootweb-133.uImage bootweb-sg350h.uImage bootweb-sg679z.uImage ctl/zx_bootweb_ctl ctl/zx_bootweb_ctl_ponwrt
 
 .PHONY: all clean

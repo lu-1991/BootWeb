@@ -80,6 +80,16 @@
 #define GPIO_SG350H_LED_NET	24U
 #define GPIO_SG350H_LED_LOS	34U
 #define GPIO_SG350H_LED_PON	63U
+
+#if defined(SOC_SG679Z)
+/* SG679Z direct GPIOs (from stock_fdt.dtb): restore=0, power=13,
+ * wan/net=16, pon=24, los=34, wlan=49, lan0..3=50..53 (active-low). */
+#define GPIO_SG679Z_BTN_RESET	0U
+#define GPIO_SG679Z_LED_POWER	13U
+#define GPIO_SG679Z_LED_NET	16U
+#define GPIO_SG679Z_LED_LOS	34U
+#define GPIO_SG679Z_LED_PON	24U
+#endif
 #endif
 
 #define SSP0_BASE		0x14f05000UL
@@ -137,6 +147,47 @@
 
 /* Partition boundaries (128 KiB block indices) */
 #if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+/* SG679Z (ZX279133 SoC, Star platform) — U-Boot env mtdparts layout.
+ * mtd numbering follows U-Boot mtdparts order (NOT physical address order):
+ *   mtd1 boot 0x0(2M) | mtd2 parameter tags 0xa700000(3M, kept) |
+ *   mtd3 kernel0 0x200000(6M) | mtd4 kernel1 0x800000(6M) |
+ *   mtd5 usercfg 0xe00000(9M) | mtd6 others 0x1700000(1M; OEM params @ +0
+ *   and +0x80000 kept; BootWeb image @ +0x20000 = 0x1720000, state @ tail) |
+ *   mtd7 wlan 0x1800000(3M, kept) | mtd8 rootfs0 0x1b00000(54M) |
+ *   mtd9 rootfs1 0x5100000(54M) | mtd10 framework0 0x8700000(16M) |
+ *   mtd11 framework1 0x9700000(16M) | mtd12 apps 0xaa00000(62M, kept) |
+ *   mtd13 plugin 0xe800000(22M, kept) |
+ *   mtd14 GN25L95_datas 0xfe00000(2M, kept)
+ * UBI = mtd8 rootfs0 .. mtd11 framework1 = blocks 216..1335 (140 MiB).
+ * parameter tags at blk1336..1359 splits the back flash and is NEVER touched.
+ */
+#define BOOTWEB_IH_NAME		"SG679Z BootWeb"
+#define BOOTWEB_IH_NAME_LEN	15U
+
+#define MTD1_UBOOT_START_BLK	0U
+#define MTD1_UBOOT_NR_BLKS	16U	/* 0x00000000..0x00200000 = boot 2 MiB */
+#define MTD1_ENV_START_BLK	12U	/* 0x00180000 = boot 末块 (U-Boot env) */
+#define MTD1_ENV_NR_BLKS	4U	/* block 12..15, 512 KiB single copy */
+
+#define MTD3_PTAG_START_BLK	1336U	/* 0x0a700000 parameter tags */
+#define MTD3_PTAG_NR_BLKS	24U	/* 3 MiB, read-only */
+
+/* BootWeb image + state live in "others" (mtd6, blk184, 1 MiB) */
+#define MTD6_MW_START_BLK	184U	/* 0x01700000 others */
+#define MTD6_MW_NR_BLKS		8U	/* 0x00100000 = 1 MiB */
+
+#define KERNEL1_START_BLK	64U	/* 0x00800000 kernel1 (OEM FIT header check) */
+#define FIRST_RESTORABLE_MTD_IDX 7U	/* g_mtd_table_sg679z[7] = mtd8 rootfs0 */
+#define LAST_RESTORABLE_MTD_IDX	10U	/* g_mtd_table_sg679z[10] = mtd11 framework1 */
+
+#define MTD8_K2_START_BLK	216U	/* 0x01b00000 rootfs0 = UBI start */
+#define MTD8_K2_NR_BLKS		280U	/* front scan window (35 MiB) */
+
+#define UBI_PART_START_BLK	216U	/* 0x01b00000 */
+#define UBI_PART_NR_BLKS	1120U	/* 0x08c00000 = 140 MiB (blocks 216..1335) */
+#else
+#if defined(SOC_SG350H)
 /* SG350H (ZX279133 SoC, Star platform) — U-Boot env mtdparts layout.
  * mtd numbering follows U-Boot mtdparts order (NOT physical address order):
  *   mtd1 boot 0x0(2M) | mtd2 parameter_tags 0x4800000(4M) | mtd3 kernel0 0x200000(32M)
@@ -170,6 +221,8 @@
 
 #define UBI_PART_START_BLK	704U	/* 0x05800000 */
 #define UBI_PART_NR_BLKS	1336U	/* 0x0a700000 = 167 MiB (blocks 704..2039) */
+#endif
+#endif
 #elif defined(SOC_ZX279133)
 #define BOOTWEB_IH_NAME		"ZX133 BootWeb"
 #define BOOTWEB_IH_NAME_LEN	13U
@@ -255,7 +308,7 @@
 #define ZXBW_MODE_OEM_ONCE	1U
 #define ZXBW_MODE_BOOTWEB	2U
 #define ZXBW_FLAG_UBI_REBUILT	0x01U
-#define ZXBW_BOARD_MASK		0x70U
+#define ZXBW_BOARD_MASK		0xF0U
 #define ZXBW_BOARD_F7610U	0x10U
 #define ZXBW_BOARD_F7610M0	0x20U
 #define ZXBW_BOARD_G7615	0x30U
@@ -263,6 +316,7 @@
 #define ZXBW_BOARD_G7615AV5	0x50U
 #define ZXBW_BOARD_G7611V2	0x60U
 #define ZXBW_BOARD_SG350H	0x70U
+#define ZXBW_BOARD_SG679Z	0x80U
 
 struct zxbw_state {
 	uint32_t magic;
@@ -390,6 +444,7 @@ int hw_is_f7610m0(void);
 int hw_is_hx5_fm1pro(void);
 int hw_is_g7611v2(void);
 int hw_is_sg350h(void);
+int hw_is_sg679z(void);
 const char *hw_get_model_name(void);
 
 /* UBI & Flash manager (ubi_flash.c) */

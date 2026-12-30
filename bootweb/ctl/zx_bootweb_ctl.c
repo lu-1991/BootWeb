@@ -43,7 +43,7 @@
 #define ZXBW_MODE_OWRT		0U
 #define ZXBW_MODE_OEM_ONCE	1U
 #define ZXBW_MODE_BOOTWEB	2U
-#define ZXBW_BOARD_MASK		0x70U
+#define ZXBW_BOARD_MASK		0xF0U
 #define ZXBW_BOARD_F7610U	0x10U
 #define ZXBW_BOARD_F7610M0	0x20U
 #define ZXBW_BOARD_G7615	0x30U
@@ -51,6 +51,7 @@
 #define ZXBW_BOARD_G7615AV5	0x50U
 #define ZXBW_BOARD_G7611V2	0x60U
 #define ZXBW_BOARD_SG350H	0x70U
+#define ZXBW_BOARD_SG679Z	0x80U
 
 /* SG350H: BootWeb image + state in "others" (mtd7, 6 MiB); U-Boot env @ boot+0x180000 */
 #define MTD_OTHERS_SIZE_SG350H	0x600000U
@@ -60,7 +61,7 @@
 static int is_zx279133_board(uint8_t flag)
 {
 	return flag == ZXBW_BOARD_G7615AV5 || flag == ZXBW_BOARD_G7611V2 ||
-	       flag == ZXBW_BOARD_SG350H;
+	       flag == ZXBW_BOARD_SG350H || flag == ZXBW_BOARD_SG679Z;
 }
 #endif
 
@@ -296,6 +297,36 @@ static int detect_device_mtd(int *mtd1_idx, int *mtd6_idx, int *mtd8_idx,
 	int m1 = -1, m6 = -1, m7 = -1, m8 = -1;
 	uint32_t s1 = 0, s6 = 0, s7 = 0, s8 = 0;
 	int is_middle = 0;
+
+	/* --- SG679Z (ZX279133 Star): others 1 MiB @ mtd6, rootfs0 @ mtd8 --- */
+	{
+		int mo = -1, mb = -1, mr = -1;
+		uint32_t so = 0, sb = 0, sr = 0;
+		if (find_mtd_info("others", &mo, &so) == 0 && so == 0x100000U &&
+		    find_mtd_info("rootfs0", &mr, &sr) == 0 &&
+		    find_mtd_info("boot", &mb, &sb) == 0) {
+			memset(cfg, 0, sizeof(*cfg));
+			cfg->board_flag = ZXBW_BOARD_SG679Z;
+			cfg->mtd1_size = sb;
+			cfg->mtd1_env_off = 0x180000U;
+			/* 512 KiB single-copy env (blk12..15), CRC over 0x7fffc, 0x00 fill */
+			cfg->env_size = 0x80000U;
+			cfg->env_blocks = 4U;
+			cfg->env_fill = 0x00U;
+			cfg->mtd6_size = so;
+			cfg->img_off = 0x20000U; /* others + 0x20000 = 0x1720000 */
+			cfg->ih_name = "SG679Z BootWeb";
+			cfg->bootcmd_val =
+				"mw.l 0x8c000000 0; nand read 0x8e000000 0x1720000 0x40000; "
+				"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+			cfg->oem_bootcmd_fallback =
+				"setenv bootargs console=ttyAMA0,115200n8 rdinit=/sbin/init; zxboot";
+			*mtd1_idx = mb;
+			*mtd6_idx = mo;
+			*mtd8_idx = -1;
+			return 0;
+		}
+	}
 
 	/* --- SG350H (ZX279133 Star): has kernel0, no kernel2; BootWeb -> "others" --- */
 	{
@@ -1028,10 +1059,11 @@ static int cmd_update_bootweb(int mtd6_idx, const char *img_path,
 #ifndef PONWRT_FIRMWARE
 static int verify_oem_kernel1_intact(const struct board_cfg *cfg)
 {
-	if (cfg->board_flag == ZXBW_BOARD_SG350H) {
-		/* SG350H (ZX279133 Star) OEM kernel header is Star-specific:
-		 * 16-byte magic, model tag "133G_STAR" at +0x90, no G7615-style
-		 * 204-byte CRC block. Just verify the header and payload exist. */
+	if (cfg->board_flag == ZXBW_BOARD_SG350H || cfg->board_flag == ZXBW_BOARD_SG679Z) {
+		/* SG350H / SG679Z (ZX279133 Star) OEM kernel header: 16-byte magic,
+		 * model tag at +0x90 ("133G_STAR" / "133G_STC"). */
+		const char *tag_needle =
+			(cfg->board_flag == ZXBW_BOARD_SG679Z) ? "133G_STC" : "133G_STAR";
 		int mk = -1;
 		uint32_t sk = 0;
 		char devk[32];
@@ -1060,7 +1092,7 @@ static int verify_oem_kernel1_intact(const struct board_cfg *cfg)
 				char tag[0x41];
 				memcpy(tag, kbuf + 0x90, 0x40);
 				tag[0x40] = '\0';
-				if (strstr(tag, "133G_STAR") != NULL) {
+				if (strstr(tag, tag_needle) != NULL) {
 					for (size_t i = 0x200U; i < sizeof(kbuf); i++) {
 						if (kbuf[i] != 0xffU) {
 							kok = 1;
@@ -1074,11 +1106,11 @@ static int verify_oem_kernel1_intact(const struct board_cfg *cfg)
 		close(fdk);
 		if (!kok) {
 			fprintf(stderr,
-				"Error: OEM kernel1 (%s) 133G_STAR header invalid; refusing install to protect U-Boot boot chain.\n",
-				devk);
+				"Error: OEM kernel1 (%s) %s header invalid; refusing install to protect U-Boot boot chain.\n",
+				devk, tag_needle);
 			return -1;
 		}
-		printf("[OK] Verified OEM kernel1 (%s) 133G_STAR header intact.\n", devk);
+		printf("[OK] Verified OEM kernel1 (%s) %s header intact.\n", devk, tag_needle);
 		return 0;
 	}
 

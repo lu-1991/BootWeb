@@ -23,6 +23,7 @@ EMBED_DEPS := zx_recv \
 	$(BOOTWEB_DIR)/bootweb-g7615.uImage \
 	$(BOOTWEB_DIR)/bootweb-133.uImage \
 	$(BOOTWEB_DIR)/bootweb-sg350h.uImage \
+	$(BOOTWEB_DIR)/bootweb-sg679z.uImage \
 	$(BOOTWEB_DIR)/ctl/zx_bootweb_ctl \
 	gen_embed.py
 

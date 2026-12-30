@@ -18,15 +18,24 @@
 #define FDT_END			9U
 
 #define UBI_PART_FRONT_BLKS	MTD8_K2_NR_BLKS
-#if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+/* SG679Z: BootWeb uImage lives in "others" + 0x20000 (0x1720000, blk186),
+ * skipping the OEM parameter pages at others+0 and others+0x80000.
+ * State uses blk190..191 at the tail; no overlap with image blocks. */
+#define BOOTWEB_IMG_START_BLK	(MTD6_MW_START_BLK + 2U)
+#define BOOTWEB_IMG_NR_BLKS	2U
+#elif defined(SOC_SG350H)
 /* BootWeb image lives at "others" + 1 MiB (0x4300000): block 536, skips the
  * OEM tag at others+0 (block 528) and stays clear of the state block at tail. */
 #define BOOTWEB_IMG_START_BLK	(MTD6_MW_START_BLK + 8U)
+#define BOOTWEB_IMG_NR_BLKS	4U
 #else
 #define BOOTWEB_IMG_START_BLK	MTD6_MW_START_BLK
-#endif
 #define BOOTWEB_IMG_NR_BLKS	4U
-#if defined(SOC_SG350H)
+#endif
+#if defined(SOC_SG679Z)
+#define UBI_PART_MIN_GOOD	1060U	/* 1120 blocks total (140 MiB), leaves margin */
+#elif defined(SOC_SG350H)
 #define UBI_PART_MIN_GOOD	1240U	/* 1336 blocks total (167 MiB), leaves margin */
 #elif defined(SOC_ZX279133)
 #define UBI_PART_MIN_GOOD	1380U
@@ -40,8 +49,14 @@ static int find_state_block(uint32_t *blk_out)
 {
 	int b;
 	/* Search backwards in rear half of mtd6 (e.g. block 51 @ 0x660000, or block 183 @ 0x16e0000) */
+#if defined(SOC_SG679Z)
+	/* SG679Z: never touch blk188 (OEM parameter copy @ others+0x80000). */
+	for (b = (int)(MTD6_MW_START_BLK + MTD6_MW_NR_BLKS - 1);
+	     b >= (int)(MTD6_MW_START_BLK + 6U); b--) {
+#else
 	for (b = (int)(MTD6_MW_START_BLK + MTD6_MW_NR_BLKS - 1);
 	     b >= (int)(MTD6_MW_START_BLK + (MTD6_MW_NR_BLKS / 2U)); b--) {
+#endif
 		if (!nand_block_is_bad((uint32_t)b)) {
 			*blk_out = (uint32_t)b;
 			return 0;
@@ -94,7 +109,9 @@ int zxbw_save_state(const struct zxbw_state *st_in)
 	st.version = ZXBW_STATE_VERSION;
 #if defined(SOC_ZX279133)
 	if ((st.reserved0 & ZXBW_BOARD_MASK) == 0U) {
-		if (hw_is_sg350h())
+		if (hw_is_sg679z())
+			st.reserved0 |= ZXBW_BOARD_SG679Z;
+		else if (hw_is_sg350h())
 			st.reserved0 |= ZXBW_BOARD_SG350H;
 		else
 			st.reserved0 |= hw_is_g7611v2() ? ZXBW_BOARD_G7611V2 : ZXBW_BOARD_G7615AV5;
@@ -260,8 +277,9 @@ void zxbw_get_identity(uint8_t mac[6], char sn[32])
 			bw_strlcpy(sn, ptag_sn, 32);
 		} else {
 #if defined(SOC_ZX279133)
-			bw_strlcpy(sn, hw_is_sg350h() ? "SG350H" :
-			           (hw_is_g7611v2() ? "G7611V2" : "G7615AV5"), 32);
+			bw_strlcpy(sn, hw_is_sg679z() ? "SG679Z" :
+			           (hw_is_sg350h() ? "SG350H" :
+			           (hw_is_g7611v2() ? "G7611V2" : "G7615AV5")), 32);
 #elif defined(SOC_ZX279132)
 			bw_strlcpy(sn, hw_is_hx5_fm1pro() ? "HX5-FM1Pro" : "G7615", 32);
 #else
@@ -724,7 +742,7 @@ static int is_legacy_merged_part(const char *name)
 #endif
 }
 
-#if defined(SOC_SG350H)
+#if defined(SOC_SG350H) && !defined(SOC_SG679Z)
 /*
  * SG350H: the ZWRT/lede SG350H DTB describes the shared UBI as an mtd-concat
  * of ubiconcat0 (0x00200000, 32 MiB) and ubiconcat1 (0x04c00000, 179 MiB),
@@ -829,7 +847,12 @@ static int patch_inner_dtb_large_ubi(uint8_t *dtb, uint32_t dtb_len)
 
 	if (dtb_len < 40U || be32_r(dtb) != FDT_MAGIC)
 		return 0;
-#if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+	/* SG679Z: no OpenWrt FIT/DTS paired yet; never rewrite an unknown DTB. */
+	(void)dtb;
+	(void)dtb_len;
+	return 0;
+#elif defined(SOC_SG350H)
 	/* SG350H: retarget the vendor mtd-concat UBI at BootWeb's 167 MiB
 	 * unified region instead of leaving the 211 MiB layout in place. */
 	return patch_inner_dtb_sg350h(dtb, dtb_len);
@@ -1087,7 +1110,9 @@ int mtd8_load_fit_to_ram(uintptr_t dst_addr, uint32_t *out_size)
 	}
 
 	if (patch_fit_fdt_large_ubi(dst, total_sz)) {
-#if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+		/* SG679Z: DTB is intentionally left unpatched. */
+#elif defined(SOC_SG350H)
 		bprintf("[BootWeb] Patched kernel FIT FDT: mtd-concat UBI -> unified 167 MiB @0x05800000\n");
 #elif defined(SOC_ZX279133)
 		bprintf("[BootWeb] Patched legacy kernel FIT FDT for unified 185 MiB UBI\n");
@@ -1784,7 +1809,12 @@ static uint8_t s_env_buf[ENV_REGION_SIZE];
 static uint8_t s_env_new[ENV_REGION_SIZE];
 
 #if defined(SOC_ZX279133)
-#if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+/* SG679Z: BootWeb uImage lives in "others" @ 0x1720000 (mtd6 + 0x20000) */
+static const char BOOTWEB_BOOTCMD_KV[] =
+	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x1720000 0x40000; "
+	"bootm 0x8e000000; setenv bootargs; bootm 0x8c000000; run bootcmd_orig";
+#elif defined(SOC_SG350H)
 /* SG350H: BootWeb uImage lives in "others" @ 0x4300000 (mtd7, +1MiB skips OEM tag) */
 static const char BOOTWEB_BOOTCMD_KV[] =
 	"bootcmd=mw.l 0x8c000000 0; nand read 0x8e000000 0x4300000 0x40000; "
@@ -2015,14 +2045,17 @@ static int verify_oem_part_on_flash(uint32_t start_blk)
 			return 0;
 
 #if defined(SOC_SG350H)
-		/* SG350H (ZX279133 Star) OEM kernel header is Star-specific:
-		 * 16-byte magic + model tag "133G_STAR" at +0x90; there is no
-		 * G7615-style 204-byte CRC block. Require payload beyond 0x200. */
+		/* SG350H / SG679Z (ZX279133 Star) OEM kernel header: 16-byte magic
+		 * + model tag at +0x90 ("133G_STAR" / "133G_STC"). */
 		{
 			char tag[0x41];
 			bw_memcpy(tag, hdr_buf + 0x90U, 0x40U);
 			tag[0x40] = '\0';
+#if defined(SOC_SG679Z)
+			if (!mem_contains(tag, 0x40U, "133G_STC"))
+#else
 			if (!mem_contains(tag, 0x40U, "133G_STAR"))
+#endif
 				return 0;
 		}
 #else
@@ -2686,9 +2719,8 @@ int bootweb_restore_oem_boot(char *msg_buf, size_t msg_sz)
 		return -1;
 
 #if defined(SOC_SG350H)
-	/* SG350H: erase ONLY the BootWeb image blocks (others+0x100000) and the
-	 * state block at the tail of "others". Keep the OEM tag at others+0 and
-	 * the ZXICVID block — never wipe the whole "others" partition. */
+	/* SG350H / SG679Z: erase ONLY the BootWeb image blocks and the state
+	 * block at the tail of "others". Keep the OEM parameter pages. */
 	for (i = 0; i < BOOTWEB_IMG_NR_BLKS; i++) {
 		uint32_t blk = BOOTWEB_IMG_START_BLK + i;
 		if (nand_block_is_bad(blk))
