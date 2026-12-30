@@ -254,3 +254,30 @@ make dist
 ## 开源协议与免责声明
 
 本项目基于 **GNU General Public License v2.0**（详见 [LICENSE](LICENSE)）开源发布。刷机存在一定风险，请在刷写任何固件或执行「重建 UBI」前务必先在网页恢复台下载保存全部分区备份；因个人操作不当造成的设备损坏需自行承担责任。
+
+
+### 5. `ZX279133`（Star SG679Z，256 MiB Denali 并口 NAND，适配新增）
+
+> SG679Z 与 SG350H 同为 ZX279133 + Denali 并口 NAND + 512 KiB 单副本 Env（`boot+0x180000`），
+> 以太网/LED 驱动复用 `SOC_ZX279133` + `SOC_SG350H`，通过新增 `SOC_SG679Z` 切换独立分区布局与 GPIO。
+> 编译产物 `dist/bootweb-sg679z.uImage`，BootWeb 镜像写入 `others`（`mtd6`，1 MiB）内 `+0x20000` = `0x01720000`，
+> 保留分区开头与 `+0x80000` 两处原厂参数页；`zxbw_state` 放在分区尾部。
+> **注意**：SG679Z 的 `parameter tags`（`mtd2` @ `0x0a700000`，3 MiB）夹在后半段中间，
+> 因此「重建 UBI」仅覆盖连续区间 `mtd8 rootfs0` ~ `mtd11 framework1`（`0x01b00000..0x0a70000`，140 MiB），
+> `wlan` / `parameter tags` / `apps` / `plugin` / `GN25L95_datas` 保持只读。
+> 当前未配对 SG679Z 的 OpenWrt FIT/DTB，引导时**不改写固件设备树**；如需刷 OpenWrt，
+> 请按目标固件 DTS 的 UBI 分区偏移同步调整 `UBI_PART_START_BLK` / `UBI_PART_NR_BLKS` 与 `patch_inner_dtb_large_ubi()`。
+
+| 区域 / 分区 | 偏移范围 | 大小 | BootWeb 权限与用途 |
+| --- | --- | --- | --- |
+| `boot` (`mtd1`) | `0x00000000 .. 0x00200000` | 2 MiB | **严格只读**，保留原厂安全引导主体；Env @ `+0x180000` 512 KiB 单副本、CRC32 覆盖 `0x7fffc`、0x00 填充 |
+| `parameter tags` (`mtd2`) | `0x0a700000 .. 0x0aa00000` | 3 MiB | **严格只读**，PON 校准数据 |
+| `kernel0` / `kernel1` (`mtd3/mtd4`) | `0x00200000..0x00800000` / `0x00800000..0x00e00000` | 6 MiB × 2 | **严格只读**，原厂内核头 tag `ZXIC 133G_STC` @ `+0x90` |
+| `usercfg` (`mtd5`) | `0x00e00000 .. 0x01700000` | 9 MiB | **严格只读** |
+| `others` (`mtd6`) | `0x01700000 .. 0x01800000` | 1 MiB | 原厂参数页 `+0` / `+0x80000` 保留；`bootweb-sg679z.uImage` @ `+0x20000`，`zxbw_state` 在分区尾部 |
+| `wlan` (`mtd7`) | `0x01800000 .. 0x01b00000` | 3 MiB | **严格只读**，Wi-Fi 校准 |
+| UBI 区 (`mtd8..mtd11`) | `0x01b00000 .. 0x0a700000` | 140 MiB | `rootfs0` / `rootfs1` / `framework0` / `framework1`；可重建 UBI 与还原备份 |
+| `apps` / `plugin` (`mtd12/mtd13`) | `0x0aa00000..0x0e800000` / `0x0e800000..0x0fe00000` | 62 MiB / 22 MiB | **严格只读**，不纳入 UBI 重建 |
+| `GN25L95_datas` (`mtd14`) | `0x0fe00000 .. 0x10000000` | 2 MiB | **严格保留**，PON 芯片数据 |
+
+原厂 `bootcmd` 为 `zxboot`，通过 `bootcmd_orig` 原样保留；进入恢复台为通电 3 秒内按住 Reset（GPIO0）、WPS（GPIO23）或无线 WLAN（GPIO22）任一键（低有效，按住 ≥50 ms 即可，与 G7615 系列一致）。

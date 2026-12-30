@@ -318,6 +318,7 @@ static void gpio_set_dir_in(uint32_t pin)
 #if defined(SOC_SG350H)
 static uint8_t g_sg350h_btn_ok;
 
+#if !defined(SOC_SG679Z)
 /* Read-modify-write one pin's mux field in the ZX279133 pinmux block
  * (0x10e20000 + bank*4; see zx279133 pinctrl driver). */
 static void pinmux_set_field(uint32_t bank_off, uint32_t shift,
@@ -329,6 +330,7 @@ static void pinmux_set_field(uint32_t bank_off, uint32_t shift,
 
 	mmio_w32(addr, (v & ~mask) | ((val << shift) & mask));
 }
+#endif
 #endif
 
 void gpio_init(void)
@@ -345,6 +347,29 @@ void gpio_init(void)
 	 * MDIO1 to GPIO, which makes every NAND page read time out and kills
 	 * LAN1.  OEM U-Boot has already configured the pinmux we need, so only
 	 * claim the Reset key and the four LED pads (read-modify-write). */
+#if defined(SOC_SG679Z)
+	/* SG679Z: keep all OEM pinmux for Denali NAND / MDIO / LEDs intact;
+	 * only claim gpio0.0 (p0-14) as the Reset recovery key. */
+	{
+		uint32_t mux;
+		mux = mmio_r32(PINMUX1_BASE + 0x00U);
+		mux = (mux & ~0x60000000U) | 0x20000000U;
+		mmio_w32(PINMUX1_BASE + 0x00U, mux);
+		g_sg350h_btn_ok =
+			(((mmio_r32(PINMUX1_BASE + 0x00U) >> 29) & 3U) == 1U);
+		if (g_sg350h_btn_ok)
+			gpio_set_dir_in(GPIO_SG679Z_BTN_RESET);
+		/* WPS (gpio1.7) / WLAN (gpio1.6) also open the 3 s recovery window;
+		 * keep OEM pinmux, only force input direction. */
+		gpio_set_dir_in(GPIO_SG679Z_BTN_WPS);
+		gpio_set_dir_in(GPIO_SG679Z_BTN_WLAN);
+		gpio_set_output(GPIO_SG679Z_LED_POWER, 0);	/* on */
+		gpio_set_output(GPIO_SG679Z_LED_NET, 1);
+		gpio_set_output(GPIO_SG679Z_LED_LOS, 1);
+		gpio_set_output(GPIO_SG679Z_LED_PON, 1);
+		return;
+	}
+#else
 	{
 		uint32_t mux;
 
@@ -369,6 +394,7 @@ void gpio_init(void)
 		gpio_set_output(GPIO_SG350H_LED_PON, 1);
 		return;
 	}
+#endif
 #endif
 	if (hw_is_g7611v2()) {
 		static const uint32_t pinmux1_g7611v2[6] = {
@@ -448,12 +474,27 @@ int gpio_get(uint32_t pin)
 int recovery_button_pressed(void)
 {
 #if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+	/* SG679Z: single Reset key on gpio0.0 (active-low). */
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG679Z_BTN_RESET) == 0)
+		return (int)GPIO_SG679Z_BTN_RESET;
+	return -1;
+#else
 	/* SG350H has a single Reset key on gpio0.0 (pinctrl pin14, active-low).
 	 * Reading is only valid when the pinmux field was claimed and DIR is
 	 * input; gpio_init() takes care of both. */
 	if (g_sg350h_btn_ok && gpio_get(GPIO_SG350H_BTN_RESET) == 0)
 		return (int)GPIO_SG350H_BTN_RESET;
+#if defined(SOC_SG679Z)
+	/* SG679Z: WLAN (gpio1.6) and WPS (gpio1.7) are active-low too and
+	 * open the same recovery window as Reset, like the G7615 boards. */
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG679Z_BTN_WLAN) == 0)
+		return (int)GPIO_SG679Z_BTN_WLAN;
+	if (g_sg350h_btn_ok && gpio_get(GPIO_SG679Z_BTN_WPS) == 0)
+		return (int)GPIO_SG679Z_BTN_WPS;
+#endif
 	return -1;
+#endif
 #else
 #if defined(SOC_ZX279133)
 	if (hw_is_g7611v2()) {
@@ -490,6 +531,24 @@ void gpio_set_output(uint32_t pin, int high)
 void led_set(uint32_t pin, int on)
 {
 #if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+	/* SG679Z front-panel LEDs: direct GPIOs, active-low. */
+	{
+		uint32_t mapped;
+		if (pin == GPIO_LED_POWER)
+			mapped = GPIO_SG679Z_LED_POWER;
+		else if (pin == GPIO_LED_FAULT || pin == GPIO_LED_LOS)
+			mapped = GPIO_SG679Z_LED_LOS;
+		else if (pin == GPIO_LED_PON)
+			mapped = GPIO_SG679Z_LED_PON;
+		else if (pin == GPIO_LED_WAN)
+			mapped = GPIO_SG679Z_LED_NET;
+		else
+			return;
+		gpio_set_output(mapped, on ? 0 : 1);
+		return;
+	}
+#else
 	/* SG350H front-panel LEDs: direct GPIOs, active-low.  Map the generic
 	 * BootWeb LED roles onto the four real lamps; WiFi/expander roles are
 	 * not wired on this board. */
@@ -509,6 +568,7 @@ void led_set(uint32_t pin, int on)
 		gpio_set_output(mapped, on ? 0 : 1);
 		return;
 	}
+#endif
 #else
 #ifdef SOC_ZX279133
 	if (hw_is_g7611v2()) {
@@ -831,9 +891,13 @@ static int is_writable_block(uint32_t block)
 	if (block < MTD1_ENV_START_BLK || block >= NAND_TOTAL_BLOCKS)
 		return 0;
 #if defined(SOC_SG350H)
-	/* GN25L95_datas (blocks 2040..2047, PON BOSA calibration) must never be
-	 * erased or written, even with restore-unlock enabled. */
-	if (block >= 2040U)
+	/* GN25L95_datas (PON BOSA calibration) must never be erased or written,
+	 * even with restore-unlock enabled. */
+#if defined(SOC_SG679Z)
+	if (block >= 2032U)	/* SG679Z: 0x0fe00000..0x10000000 = 2 MiB */
+#else
+	if (block >= 2040U)	/* SG350H: 0x0ff00000..0x10000000 = 1 MiB */
+#endif
 		return 0;
 #endif
 	if (block >= MTD1_ENV_START_BLK && block < MTD1_ENV_START_BLK + MTD1_ENV_NR_BLKS)
@@ -928,7 +992,11 @@ static int is_writable_block(uint32_t block)
 #define DN_ERASE_CMD			0x01U
 
 #define DN_PAGE_SIZE			2048U
-#define DN_OOB_SIZE			64U
+#if defined(SOC_SG679Z)
+#define DN_OOB_SIZE			128U	/* ZENTEL 256 MiB: 2048+128 B OOB */
+#else
+#define DN_OOB_SIZE			64U	/* Toshiba TC58BVG1S3HTA00: 2048+64 B OOB */
+#endif
 #define DN_PAGES_PER_BLK		64U
 #define DN_ECC_STEPS			4U
 #define DN_ECC_STEP_SIZE		512U
@@ -1699,8 +1767,57 @@ static const struct mtd_info_entry g_mtd_table_sg350h[14] = {
 	{ "GN25L95_datas",  0x0ff00000U, 0x0100000U }, /* mtd14 — kept (PON phy data) */
 };
 
+/* SG679Z (ZX279133 Star) mtd table — order follows U-Boot mtdparts,
+ * indices 7..10 (mtd8..mtd11) are inside the 140 MiB UBI rebuild range;
+ * parameter tags (mtd2), wlan, apps, plugin and GN25L95_datas are kept. */
+static const struct mtd_info_entry g_mtd_table_sg679z[14] = {
+	{ "boot",           0x0000000U, 0x0200000U }, /* mtd1 */
+	{ "parameter tags", 0x0a700000U, 0x0300000U }, /* mtd2 */
+	{ "kernel0",        0x0020000U, 0x0600000U }, /* mtd3 */
+	{ "kernel1",        0x0080000U, 0x0600000U }, /* mtd4 */
+	{ "usercfg",        0x00e0000U, 0x0900000U }, /* mtd5 */
+	{ "others",         0x0170000U, 0x0100000U }, /* mtd6 (BootWeb) */
+	{ "wlan",           0x0180000U, 0x0300000U }, /* mtd7 */
+	{ "rootfs0",        0x01b0000U, 0x3600000U }, /* mtd8 = UBI start */
+	{ "rootfs1",        0x0510000U, 0x3600000U }, /* mtd9 */
+	{ "framework0",     0x0870000U, 0x1000000U }, /* mtd10 */
+	{ "framework1",     0x0970000U, 0x1000000U }, /* mtd11 = UBI end */
+	{ "apps",           0x0aa0000U, 0x3e00000U }, /* mtd12 */
+	{ "plugin",         0x0e80000U, 0x1600000U }, /* mtd13 */
+	{ "GN25L95_datas",  0x0fe0000U, 0x0200000U }, /* mtd14 — kept */
+};
+
+int hw_is_sg679z(void)
+{
+#if defined(SOC_SG679Z)
+	return 1;
+#else
+	struct zxbw_state st;
+	static uint8_t pg[NAND_PAGE_SIZE];
+	uint32_t blk;
+	if (zxbw_load_state(&st) == 0 &&
+	    (st.reserved0 & ZXBW_BOARD_MASK) == ZXBW_BOARD_SG679Z)
+		return 1;
+	for (blk = 64U; blk < 72U; blk++) {
+		if (nand_block_is_bad(blk))
+			continue;
+		if (nand_read_page(blk, 0, pg) == 0 &&
+		    le32_r(pg + 0) == 0x99999999U &&
+		    le32_r(pg + 4) == 0x44444444U &&
+		    le32_r(pg + 8) == 0x55555555U &&
+		    le32_r(pg + 12) == 0xaaaaaaaaU)
+			return buf_contains_str(pg + 0x90U, 0x40U, "133G_STC");
+	}
+	return 0;
+#endif
+}
+
 int hw_is_sg350h(void)
 {
+#if defined(SOC_SG679Z)
+	/* SG679Z shares the Star/Denali platform drivers with SG350H. */
+	return 1;
+#else
 	static int s_is_sg350h = -1;
 	static uint8_t pg[NAND_PAGE_SIZE];
 	struct zxbw_state st;
@@ -1743,6 +1860,7 @@ int hw_is_sg350h(void)
 
 	s_is_sg350h = 0;
 	return 0;
+#endif
 }
 
 int hw_is_f7610m0(void)
@@ -1831,6 +1949,8 @@ int hw_is_g7611v2(void)
 
 const char *hw_get_model_name(void)
 {
+	if (hw_is_sg679z())
+		return "Star SG679Z (256MB)";
 	if (hw_is_sg350h())
 		return "Star SG350H (256MB)";
 	return hw_is_g7611v2() ? "ZXHN G7611V2 (256MB)" : "ZXHN G7615AV5 (256MB)";
@@ -1838,6 +1958,11 @@ const char *hw_get_model_name(void)
 
 const struct mtd_info_entry *get_mtd_table(uint32_t *count)
 {
+	if (hw_is_sg679z()) {
+		if (count)
+			*count = 14U;
+		return g_mtd_table_sg679z;
+	}
 	if (hw_is_sg350h()) {
 		if (count)
 			*count = 14U;
@@ -2021,6 +2146,11 @@ int hw_is_f7610m0(void)
 }
 
 int hw_is_hx5_fm1pro(void)
+{
+	return 0;
+}
+
+int hw_is_sg679z(void)
 {
 	return 0;
 }

@@ -48,6 +48,7 @@ jobs:
               "bootweb-g7615.uImage": "G7615 BootWeb",
               "bootweb-133.uImage": "ZX133 BootWeb",
               "bootweb-sg350h.uImage": "SG350H BootWeb",
+              "bootweb-sg679z.uImage": "SG679Z BootWeb",
           }
           ok = True
           for name, title in EXPECT.items():
@@ -100,8 +101,9 @@ jobs:
             | `bootweb-g7615.uImage` | ZX279132 (G7615 / HX5-FM1Pro) |
             | `bootweb-133.uImage` | ZX279133 (G7615AV5 / G7611V2) |
             | `bootweb-sg350h.uImage` | ZX279133 (Star SG350H) |
+            | `bootweb-sg679z.uImage` | ZX279133 (Star SG679Z) |
 
-            `BootWeb-Windows刷机工具.zip` 已内嵌四平台镜像，自动识别机型。
+            `BootWeb-Windows刷机工具.zip` 已内嵌五平台镜像，自动识别机型。
           files: |
             dist/*.uImage
             dist/*.zip

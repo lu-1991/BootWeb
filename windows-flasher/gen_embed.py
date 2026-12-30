@@ -18,6 +18,7 @@ ASSETS = [
     ("bootweb-g7615.uImage", os.path.join(ROOT, "bootweb", "bootweb-g7615.uImage")),
     ("bootweb-133.uImage", os.path.join(ROOT, "bootweb", "bootweb-133.uImage")),
     ("bootweb-sg350h.uImage", os.path.join(ROOT, "bootweb", "bootweb-sg350h.uImage")),
+    ("bootweb-sg679z.uImage", os.path.join(ROOT, "bootweb", "bootweb-sg679z.uImage")),
     ("zx_bootweb_ctl", os.path.join(ROOT, "bootweb", "ctl", "zx_bootweb_ctl")),
 ]
 

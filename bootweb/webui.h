@@ -39,7 +39,9 @@ static const char BOOTWEB_HTML[] =
 ".rst-item input[type=file]{min-width:170px;padding:5px 8px;background:#1e293b}"
 ".rst-foot{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid #334155}"
 "</style></head><body><div class='wrap'>"
-#if defined(SOC_SG350H)
+#if defined(SOC_SG679Z)
+"<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>SG679Z | 192.168.1.1</span></div>"
+#elif defined(SOC_SG350H)
 "<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>SG350H | 192.168.1.1</span></div>"
 #elif defined(SOC_ZX279133)
 "<div class='hdr'><h1>BootWeb 恢复台</h1><span class='badge'>ZX279133 | 192.168.1.1</span></div>"
